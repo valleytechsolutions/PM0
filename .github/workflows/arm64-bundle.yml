@@ -1,0 +1,418 @@
+name: Build pinned ARM64 upstream bundle
+
+on:
+  schedule:
+    - cron: "17 11 * * *"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Upstream source channel
+        required: true
+        type: choice
+        default: master
+        options:
+          - master
+          - stable
+          - prerelease
+      publish:
+        description: Publish verified bundle after physical acceptance and public launch
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    if: ${{ (github.event.repository.private == true && github.event_name != 'schedule') || (github.event.repository.private == false && vars.PM0_HARDWARE_ACCEPTED == 'true' && vars.PM0_REDISTRIBUTION_REVIEWED == 'true') }}
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: ${{ fromJSON(github.event_name == 'schedule' && '["master","stable","prerelease"]' || format('["{0}"]', inputs.channel)) }}
+    container:
+      image: debian:trixie
+    timeout-minutes: 180
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git ca-certificates make build-essential pkg-config gcc-arm-none-eabi \
+            libnewlib-dev libreadline-dev libbz2-dev liblz4-dev libbluetooth-dev \
+            libpython3-dev python3 python3-dev liblua5.4-dev lua5.4 \
+            libssl-dev libgd-dev binutils file dpkg-dev
+      - uses: actions/checkout@v4
+      - name: Resolve exact upstream source
+        id: resolve
+        env:
+          PM0_CHANNEL: ${{ matrix.channel }}
+          PM0_SCHEDULED: ${{ github.event_name == 'schedule' }}
+          PM0_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          from dataclasses import asdict
+          import json
+          import os
+          from pathlib import Path
+          from urllib.error import HTTPError, URLError
+          from urllib.request import Request, urlopen
+          from pm0.releases import ReleaseUnavailable, resolve
+
+          scheduled = os.environ["PM0_SCHEDULED"] == "true"
+          try:
+              ref = resolve(os.environ["PM0_CHANNEL"])
+          except ReleaseUnavailable as exc:
+              if not scheduled:
+                  raise
+              print(f"Skipping unavailable {os.environ['PM0_CHANNEL']}: {exc}")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  output.write("available=false\n")
+              raise SystemExit(0)
+          if scheduled:
+              name = f"pm0-bundle-{ref.sha}-arm64.tar.gz"
+              url = f"https://api.github.com/repos/{os.environ['PM0_REPOSITORY']}/releases/tags/upstream-{ref.sha}"
+              try:
+                  with urlopen(Request(url, headers={"Accept": "application/vnd.github+json"}), timeout=20) as response:
+                      assets = {asset.get("name") for asset in json.load(response).get("assets", [])}
+                  if {name, name + ".sha256"}.issubset(assets):
+                      print(f"Skipping already published {ref.channel} {ref.sha}")
+                      with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                          output.write("available=false\n")
+                      raise SystemExit(0)
+              except (HTTPError, URLError):
+                  pass
+          Path("source-ref.json").write_text(json.dumps(asdict(ref), indent=2) + "\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write("available=true\n")
+          print(f"{ref.channel}: {ref.ref} -> {ref.sha}")
+          PY
+      - name: Check out one immutable commit
+        if: steps.resolve.outputs.available == 'true'
+        run: |
+          sha="$(python3 -c 'import json; print(json.load(open("source-ref.json"))["sha"])')"
+          git clone --filter=blob:none https://github.com/RfidResearchGroup/proxmark3.git upstream
+          git -C upstream checkout --detach "$sha"
+          test "$(git -C upstream rev-parse HEAD)" = "$sha"
+          git -C upstream worktree add --detach ../firmware-rdv4 "$sha"
+          git -C upstream worktree add --detach ../firmware-pm5 "$sha"
+          git -C upstream worktree add --detach ../firmware-generic "$sha"
+      - name: Apply checked headless graphics bridge
+        if: steps.resolve.outputs.available == 'true'
+        run: python3 patches/apply_graphics.py upstream
+      - name: Apply checked HF tune value stream
+        if: steps.resolve.outputs.available == 'true'
+        run: python3 patches/apply_tune_stream.py upstream
+      - name: Apply checked read-only RDV4 bootloader probe
+        if: steps.resolve.outputs.available == 'true'
+        run: python3 patches/apply_bootloader_probe.py upstream
+      - name: Build native ARM64 upstream client
+        if: steps.resolve.outputs.available == 'true'
+        run: |
+          make -C upstream -j2 client SKIPQT=1 FORCEPYTHON=1 FORCEBT=1 PLATFORM=PM5 PLATFORM_EXTRAS=BWM
+          test -x upstream/client/proxmark3
+          file upstream/client/proxmark3
+          readelf -h upstream/client/proxmark3 | grep -q 'AArch64'
+          ! ldd upstream/client/proxmark3 | grep -q 'not found'
+          if upstream/client/proxmark3 --bootloader-version > bootloader-probe-smoke.txt 2>&1; then
+            echo 'Read-only bootloader probe unexpectedly succeeded without a device' >&2
+            exit 1
+          fi
+          grep -q 'PM0 bootloader probe requires an explicit USB CDC port' bootloader-probe-smoke.txt
+          ! grep -q 'PM0_BOOTLOADER_PROBE mode=bootrom' bootloader-probe-smoke.txt
+          upstream/client/proxmark3 --command 'hw version' > client-features.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          output = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', Path('client-features.txt').read_text())
+          for label in ('Native BT support', 'Python script support', 'Lua script support'):
+              assert re.search(re.escape(label) + r'\.{2,}\s*present\b', output, re.I), label
+          PY
+      - name: Build pinned read-only RDV4 v7 probe client
+        if: steps.resolve.outputs.available == 'true'
+        run: |
+          git clone --depth 1 --branch v4.21611 https://github.com/RfidResearchGroup/proxmark3.git legacy-rdv4-v7
+          test "$(git -C legacy-rdv4-v7 rev-parse HEAD)" = aaacc75e9fc4eb8d0bca4d834423a57f9b90f36f
+          make -C legacy-rdv4-v7 -j2 client SKIPQT=1 SKIPPYTHON=1 SKIPBT=1 SKIPGD=1
+          test -x legacy-rdv4-v7/client/proxmark3
+          readelf -h legacy-rdv4-v7/client/proxmark3 | grep -q 'AArch64'
+          ! ldd legacy-rdv4-v7/client/proxmark3 | grep -q 'not found'
+      - name: Smoke test all three upstream script engines offline
+        if: steps.resolve.outputs.available == 'true'
+        run: |
+          lua=upstream/client/luascripts/pm0_ci_smoke.lua
+          py=upstream/client/pyscripts/pm0_ci_smoke.py
+          cmd=upstream/client/cmdscripts/pm0_ci_smoke.cmd
+          test ! -e "$lua" && test ! -e "$py" && test ! -e "$cmd"
+          trap 'rm -f "$lua" "$py" "$cmd"' EXIT
+          printf 'require("pm3")\nprint("PM0_LUA_SMOKE_OK")\n' > "$lua"
+          printf 'import pm3\nprint("PM0_PY_SMOKE_OK")\n' > "$py"
+          printf 'hw version\n' > "$cmd"
+          upstream/client/proxmark3 --command 'script run pm0_ci_smoke.lua' > lua-smoke.txt 2>&1
+          grep -q 'PM0_LUA_SMOKE_OK' lua-smoke.txt
+          upstream/client/proxmark3 --command 'script run pm0_ci_smoke.py' > python-smoke.txt 2>&1
+          grep -q 'PM0_PY_SMOKE_OK' python-smoke.txt
+          upstream/client/proxmark3 --command 'script run pm0_ci_smoke.cmd' > cmd-smoke.txt 2>&1
+          grep -q 'Python script support' cmd-smoke.txt
+      - name: Build ARM64 CPU recovery helpers
+        if: steps.resolve.outputs.available == 'true'
+        run: |
+          make -C upstream -j2 mfc_card_only mfulc_des_brute SKIPQT=1
+          for binary in \
+            upstream/tools/mfc/card_only/staticnested_1nt \
+            upstream/tools/mfc/card_only/staticnested_2x1nt_rf08s \
+            upstream/tools/mfc/card_only/staticnested_2x1nt_rf08s_1key \
+            upstream/tools/mfulc_des_brute/mfulc_des_brute; do
+            test -x "$binary"
+            readelf -h "$binary" | grep -q 'AArch64'
+            ! ldd "$binary" | grep -q 'not found'
+          done
+      - name: Build RDV4.01 BlueShark firmware
+        if: steps.resolve.outputs.available == 'true'
+        run: |
+          make -C firmware-rdv4 -j2 bootrom fullimage PLATFORM=PM3RDV4 PLATFORM_EXTRAS=BTADDON SKIPQT=1
+          test -s firmware-rdv4/bootrom/obj/bootrom.elf
+          test -s firmware-rdv4/armsrc/obj/fullimage.elf
+      - name: Build PM5 BWM firmware
+        if: steps.resolve.outputs.available == 'true'
+        run: |
+          make -C firmware-pm5 -j2 bootrom fullimage recovery PLATFORM=PM5 PLATFORM_EXTRAS=BWM SKIPQT=1
+          test -s firmware-pm5/bootrom/obj/bootrom.elf
+          test -s firmware-pm5/armsrc/obj/fullimage.elf
+          test -s firmware-pm5/recovery/recovery.bin
+      - name: Validate and stage PM5 DFU recovery image
+        if: steps.resolve.outputs.available == 'true'
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import subprocess
+
+          ref = json.loads(Path('source-ref.json').read_text())
+          sha = ref['sha']
+          assert subprocess.check_output(['git', '-C', 'firmware-pm5', 'rev-parse', 'HEAD'], text=True).strip() == sha
+          root = Path('firmware-pm5')
+          bootrom = (root / 'recovery/bootrom.bin').read_bytes()
+          fullimage = (root / 'recovery/fullimage.bin').read_bytes()
+          recovery = (root / 'recovery/recovery.bin').read_bytes()
+          assert len(bootrom) == 0x4000, 'PM5 DFU bootrom must fill the first 16 KiB'
+          assert fullimage and len(recovery) <= 1024 * 1024, 'PM5 DFU image exceeds the documented 1 MiB flash range'
+          assert recovery == bootrom + fullimage, 'PM5 DFU image differs from the pinned bootrom and fullimage'
+          digest = lambda data: hashlib.sha256(data).hexdigest()
+          output = Path('recovery-artifact')
+          output.mkdir(exist_ok=True)
+          name = f'pm0-pm5-recovery-{sha}.bin'
+          (output / name).write_bytes(recovery)
+          (output / (name + '.sha256')).write_text(f'{digest(recovery)}  {name}\n')
+          metadata = {
+              'upstream_repository': 'RfidResearchGroup/proxmark3',
+              'upstream_sha': sha,
+              'channel': ref['channel'],
+              'platform': 'PM5',
+              'platform_extras': 'BWM',
+              'size': len(recovery),
+              'sha256': digest(recovery),
+              'bootrom_binary_sha256': digest(bootrom),
+              'fullimage_binary_sha256': digest(fullimage),
+              'bootrom_elf_sha256': digest((root / 'bootrom/obj/bootrom.elf').read_bytes()),
+              'fullimage_elf_sha256': digest((root / 'armsrc/obj/fullimage.elf').read_bytes()),
+          }
+          (output / 'provenance.json').write_text(json.dumps(metadata, indent=2) + '\n')
+          print(f'Validated PM5 DFU recovery image: {name} ({len(recovery)} bytes; SHA-256 {digest(recovery)})')
+          PY
+          (cd recovery-artifact; sha256sum -c *.sha256)
+      - name: Build generic PM3 firmware
+        if: steps.resolve.outputs.available == 'true'
+        run: |
+          make -C firmware-generic -j2 bootrom fullimage PLATFORM=PM3GENERIC SKIPQT=1
+          test -s firmware-generic/bootrom/obj/bootrom.elf
+          test -s firmware-generic/armsrc/obj/fullimage.elf
+      - name: Index exact upstream commands and scripts
+        if: steps.resolve.outputs.available == 'true'
+        run: |
+          python3 -m pm0.catalog --client upstream/client/proxmark3 --source upstream --output upstream/pm0-catalog.json
+          upstream/client/proxmark3 --markdown > upstream-markdown.txt
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          data = json.load(open("upstream/pm0-catalog.json"))
+          assert data["format"] == 1
+          commands = [item for item in data['entries'] if item['kind'] == 'command']
+          scripts = [item for item in data['entries'] if item['kind'] == 'script']
+          markdown_rows = [line.split('|', 3) for line in Path('upstream-markdown.txt').read_text().splitlines()
+                           if line.startswith('|`')]
+          upstream_paths = {columns[1].strip().strip('`').strip() for columns in markdown_rows
+                            if len(columns) == 4}
+          catalog_paths = {item['path'] for item in commands}
+          assert len(upstream_paths) > 900, 'upstream markdown is unexpectedly small'
+          assert not upstream_paths - catalog_paths, \
+              f'catalog omitted upstream commands: {sorted(upstream_paths - catalog_paths)[:25]}'
+          expected_scripts = set()
+          for folder, suffix in [('luascripts', '.lua'), ('cmdscripts', '.cmd'), ('pyscripts', '.py')]:
+              root = Path('upstream/client') / folder
+              for path in root.rglob('*'):
+                  if path.is_file() and path.suffix.lower() == suffix and not path.name.startswith('_') and 'test' not in path.parts:
+                      expected_scripts.add(path.relative_to('upstream').as_posix())
+          actual_scripts = {item['source_file'] for item in scripts}
+          assert actual_scripts == expected_scripts, f'script catalog differs: {len(expected_scripts ^ actual_scripts)} paths'
+          missing = data['missing_fulltext']
+          assert len(missing) <= 25, f'too many commands lack full help: {missing[:25]}'
+          print(f"{len(commands)} unique commands vs {len(upstream_paths)} upstream paths "
+                f"({len(markdown_rows)} rows); {len(scripts)} scripts; "
+                f"{len(missing)} without full help: {missing}")
+          PY
+      - name: Verify BWM resource and assemble source-pinned bundle
+        if: steps.resolve.outputs.available == 'true'
+        run: |
+          python3 - <<'PY'
+          from dataclasses import fields
+          import json
+          from pathlib import Path
+          from pm0.releases import SourceRef
+          from pm0.updater import build_bundle
+
+          data = json.loads(Path("source-ref.json").read_text())
+          ref = SourceRef(**{field.name: data[field.name] for field in fields(SourceRef)})
+          archive = build_bundle(
+              Path("upstream"),
+              {"rdv4": Path("firmware-rdv4"), "pm5": Path("firmware-pm5"),
+               "pm3generic": Path("firmware-generic")},
+              Path("dist"), ref, legacy_probe_source=Path("legacy-rdv4-v7"))
+          print(archive)
+          PY
+          cd dist
+          sha256sum -c *.sha256
+      - name: Inventory upstream source notices
+        if: steps.resolve.outputs.available == 'true'
+        run: python3 tools/audit_upstream_notices.py --source upstream --output dist/notice-report.json
+      - name: Inventory legacy RDV4 probe source notices
+        if: steps.resolve.outputs.available == 'true'
+        run: python3 tools/audit_upstream_notices.py --source legacy-rdv4-v7 --output dist/legacy-notice-report.json
+      - name: Package corresponding source for pinned legacy probe
+        if: steps.resolve.outputs.available == 'true'
+        run: |
+          name=pm0-legacy-rdv4-v7-source-aaacc75e9fc4eb8d0bca4d834423a57f9b90f36f.tar.gz
+          git -C legacy-rdv4-v7 archive --format=tar.gz --prefix=proxmark3-v4.21611/ -o "$(pwd)/dist/$name" HEAD
+          tar -tzf "dist/$name" 'proxmark3-v4.21611/include/pm3_cmd.h' >/dev/null
+          (cd dist; sha256sum "$name" > "$name.sha256")
+      - name: Require clear source notices before public packaging
+        if: steps.resolve.outputs.available == 'true' && github.event.repository.private == false
+        run: |
+          sha="$(python3 -c 'import json; print(json.load(open("source-ref.json"))["sha"])')"
+          python3 tools/audit_upstream_notices.py --check-report dist/notice-report.json --sha "$sha"
+          python3 tools/audit_upstream_notices.py --check-report dist/legacy-notice-report.json --sha aaacc75e9fc4eb8d0bca4d834423a57f9b90f36f
+      - name: Build offline APPLaunch package
+        if: steps.resolve.outputs.available == 'true'
+        run: |
+          python3 tools/build_deb.py --bundle dist/pm0-bundle-*-arm64.tar.gz --out dist
+          (cd dist; sha256sum -c *.deb.sha256)
+          dpkg-deb --info dist/*.deb
+          # Check package resolution against Debian Trixie ARM64 repositories.
+          # The stock Cardputer Zero image still needs its own install preflight.
+          apt-get --simulate --no-remove install ./dist/*.deb
+      - name: Verify package provenance and embedded bundle
+        if: steps.resolve.outputs.available == 'true'
+        run: |
+          test "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 tools/verify_package.py \
+            --bundle dist/pm0-bundle-*-arm64.tar.gz \
+            --deb dist/pm0_*_arm64.deb \
+            --source-ref source-ref.json \
+            --pm0-commit "$GITHUB_SHA" \
+            --out dist/package-provenance.json
+      - name: Import packaged Python script dependencies on ARM64
+        if: steps.resolve.outputs.available == 'true'
+        run: |
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            python3-pil python3-bitarray python3-bleak python3-cryptography \
+            python3-matplotlib python3-numpy python3-pyaudio \
+            python3-pycryptodome python3-requests
+          PYTHONNOUSERSITE=1 python3 - <<'PY'
+          import importlib
+          for name in ('PIL', 'bitarray', 'bleak', 'cryptography', 'matplotlib',
+                       'numpy', 'pyaudio', 'Cryptodome', 'requests'):
+              importlib.import_module(name)
+              print(f'{name}: import OK')
+          PY
+          cp -a vendor/pyamiibo-0.2/amiibo upstream/client/pyscripts/amiibo
+          printf 'from amiibo import AmiiboDump, AmiiboMasterKey\nprint("PM0_AMIIBO_IMPORT_OK")\n' \
+            > upstream/client/pyscripts/pm0_ci_amiibo.py
+          upstream/client/proxmark3 --command 'script run pm0_ci_amiibo.py' > amiibo-smoke.txt 2>&1
+          grep -q 'PM0_AMIIBO_IMPORT_OK' amiibo-smoke.txt
+          if grep -q 'PM0: expose value samples' upstream/client/src/ui.c; then
+            tar -xOzf dist/pm0-bundle-*-arm64.tar.gz client/pyscripts/theremin.py \
+              > upstream/client/pyscripts/theremin.py
+            cat > upstream/client/pyscripts/pm0_ci_theremin.py <<'PY'
+          import pm3
+          import theremin
+
+          assert hasattr(pm3.pm3, "console_stream")
+          samples = []
+          class TestDevice:
+              def console_stream(self, command, callback):
+                  assert command == "hf tune --value"
+                  callback("\r[=] 1200 mV /  1 V /  6 Vmax\r")
+                  return 0
+
+          pm3.pm3 = TestDevice
+          assert theremin.run_pm3_cmd(samples.append) == 0
+          assert samples == ["[=] 1200 mV /  1 V /  6 Vmax"], samples
+          print("PM0_THEREMIN_STREAM_OK")
+          PY
+            upstream/client/proxmark3 --command 'script run pm0_ci_theremin.py' > theremin-smoke.txt 2>&1
+            grep -q 'PM0_THEREMIN_STREAM_OK' theremin-smoke.txt
+          else
+            echo 'This upstream client predates embedded console_stream; retaining its theremin script unchanged.'
+          fi
+      - uses: actions/upload-artifact@v4
+        if: steps.resolve.outputs.available == 'true'
+        with:
+          name: pm0-arm64-${{ matrix.channel }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+            dist/*.deb
+            dist/package-provenance.json
+            dist/notice-report.json
+            dist/legacy-notice-report.json
+            source-ref.json
+            recovery-artifact/*.bin
+            recovery-artifact/*.sha256
+            recovery-artifact/provenance.json
+          if-no-files-found: error
+
+  publish:
+    if: ${{ (inputs.publish == true || github.event_name == 'schedule') && github.event.repository.private == false && vars.PM0_HARDWARE_ACCEPTED == 'true' && vars.PM0_REDISTRIBUTION_REVIEWED == 'true' }}
+    needs: bundle
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: pm0-arm64-*
+          path: release-input
+      - name: Publish source-pinned release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for input_dir in release-input/pm0-arm64-*; do
+            test -f "$input_dir/source-ref.json" || continue
+            sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha"])' "$input_dir/source-ref.json")"
+            python3 tools/audit_upstream_notices.py --check-report "$input_dir/dist/notice-report.json" --sha "$sha"
+            python3 tools/audit_upstream_notices.py --check-report "$input_dir/dist/legacy-notice-report.json" --sha aaacc75e9fc4eb8d0bca4d834423a57f9b90f36f
+            test -f "$input_dir/dist/pm0-legacy-rdv4-v7-source-aaacc75e9fc4eb8d0bca4d834423a57f9b90f36f.tar.gz"
+            tag="upstream-$sha"
+            printf 'ARM64 PM0 bundle built from RfidResearchGroup/proxmark3 commit %s.\nFirmware images, client and catalog share this source revision.\n' "$sha" > release-notes.txt
+            if ! gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+              gh release create "$tag" --repo "$GH_REPO" --title "PM0 upstream ${sha:0:12}" --notes-file release-notes.txt
+            fi
+            gh release upload "$tag" "$input_dir"/dist/*.tar.gz "$input_dir"/dist/*.sha256 "$input_dir"/dist/*.deb \
+              "$input_dir"/dist/package-provenance.json \
+              --repo "$GH_REPO" --clobber
+          done

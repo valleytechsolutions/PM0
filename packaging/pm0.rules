@@ -1,0 +1,5 @@
+# Proxmark USB CDC ports used by the RfidResearchGroup client.
+# IDs and ModemManager handling follow the upstream Proxmark3 dialout rule.
+ACTION=="add|change", SUBSYSTEM=="tty", ATTRS{idVendor}=="2d2d", ATTRS{idProduct}=="504d", ENV{ID_MM_DEVICE_IGNORE}="1", MODE="0660", GROUP="dialout"
+ACTION=="add|change", SUBSYSTEM=="tty", ATTRS{idVendor}=="9ac4", ATTRS{idProduct}=="4b8f", ENV{ID_MM_DEVICE_IGNORE}="1", MODE="0660", GROUP="dialout"
+ACTION=="add|change", SUBSYSTEM=="tty", ATTRS{idVendor}=="502d", ATTRS{idProduct}=="502d", ENV{ID_MM_DEVICE_IGNORE}="1", MODE="0660", GROUP="dialout"

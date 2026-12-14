@@ -1,0 +1,1725 @@
+"""PM0's keyboard-first interface for the Cardputer Zero framebuffer."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from datetime import datetime
+from pathlib import Path
+from queue import Empty, Queue
+import threading
+from typing import Callable
+from uuid import uuid4
+
+from PIL import Image, ImageDraw, ImageFont
+
+from . import __version__
+from .backend import Connection, discover_usb, find_client, probe_usb_identity, usb_access, validate_endpoint
+from .ble_bridge import BwmBridge
+from .connections import bluetooth_connection_choices, pair_blueshark, pair_bwm, scan_bluetooth
+from .key_activity import KeyActivity, KeyActivitySnapshot
+from .keys import Key, navigation
+from .theme import THEMES, Theme, load_theme, save_theme, settings_path
+
+
+WIDTH, HEIGHT = 320, 170
+MAX_CONSOLE_CAPTURE_BYTES = 32 * 1024 * 1024
+MENU = (
+    "Connections",
+    "All commands",
+    "Console",
+    "Key activity",
+    "Quick actions",
+    "Flash device",
+    "Updates",
+    "Files",
+    "Themes",
+    "Raw console capture",
+)
+QUICK = (
+    ("Hardware version", "hw version"),
+    ("Hardware status", "hw status"),
+    ("HF search", "hf search"),
+    ("LF search", "lf search"),
+    ("Antenna tune", "hw tune"),
+)
+KEY_WORKFLOWS = (
+    ("Classic key recovery", "hf mf autopwn"),
+    ("Classic fast key check", "hf mf fchk"),
+    ("Classic key check", "hf mf chk"),
+    ("MIFARE Plus key check", "hf mfp chk"),
+    ("iCLASS key check", "hf iclass chk"),
+)
+CHANNELS = ("master", "stable", "prerelease")
+UPDATE_OPTIONS = ("Channel", "Check + stage", "Import local bundle", "Activate staged", "Rollback previous")
+LOCAL_BUNDLE_NAME = re.compile(r"pm0-bundle-[0-9a-f]{40}-arm64\.tar\.gz\Z")
+FLASH_CHOICES = (
+    ("RDV4 bootrom", "rdv4", "bootrom", False),
+    ("RDV4 full image", "rdv4", "fullimage", False),
+    ("RDV4 bootrom + full", "rdv4", "both", False),
+    ("PM5 first USB setup", "pm5", "both", True),
+    ("PM5 later full image", "pm5", "fullimage", False),
+    ("PM5 bootrom only", "pm5", "bootrom", False),
+    ("PM5 BWM module", "bwm", "upgrade", False),
+    ("Generic PM3 bootrom", "pm3generic", "bootrom", False),
+    ("Generic PM3 full image", "pm3generic", "fullimage", False),
+    ("Generic PM3 both", "pm3generic", "both", False),
+)
+
+
+def _font(size: int, bold: bool = False):
+    base = "/usr/share/fonts/truetype/dejavu/DejaVuSans"
+    try:
+        return ImageFont.truetype(base + ("-Bold.ttf" if bold else ".ttf"), size)
+    except OSError:
+        return ImageFont.load_default()
+
+
+FONT = _font(11)
+SMALL = _font(9)
+TITLE = _font(12, True)
+
+
+def _fit(draw: ImageDraw.ImageDraw, value: str, width: int, font=FONT) -> str:
+    if draw.textlength(value, font=font) <= width:
+        return value
+    while value and draw.textlength(value + "…", font=font) > width:
+        value = value[:-1]
+    return value + "…"
+
+
+def _wrap(draw: ImageDraw.ImageDraw, value: str, width: int, font=SMALL) -> list[str]:
+    result: list[str] = []
+    for line in value.replace("\r", "").split("\n"):
+        if not line:
+            result.append("")
+            continue
+        current = ""
+        for word in line.split(" "):
+            candidate = (current + " " + word).strip()
+            if draw.textlength(candidate, font=font) <= width:
+                current = candidate
+                continue
+            if current:
+                result.append(current)
+            current = ""
+            while word and draw.textlength(word, font=font) > width:
+                cut = len(word)
+                while cut > 1 and draw.textlength(word[:cut], font=font) > width:
+                    cut -= 1
+                result.append(word[:cut])
+                word = word[cut:]
+            current = word
+        result.append(current)
+    return result
+
+
+def config_path() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return base / "pm0" / "connections.json"
+
+
+def load_endpoints(path: Path) -> list[str]:
+    candidates = [path]
+    if not path.exists() and path.name == "connections.json" and path.parent.name == "pm0":
+        candidates.append(path.parent.parent / "pm-zero" / "connections.json")
+    for candidate in candidates:
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, list):
+            continue
+        endpoints: list[str] = []
+        for value in data:
+            try:
+                endpoint = validate_endpoint(value)
+            except (TypeError, ValueError):
+                continue
+            if endpoint not in endpoints:
+                endpoints.append(endpoint)
+        return endpoints
+    return []
+
+
+def save_endpoints(path: Path, endpoints: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(endpoints, indent=2) + "\n", encoding="utf-8")
+    temporary.chmod(0o600)
+    temporary.replace(path)
+
+
+def workspace_path() -> Path:
+    return Path.home() / "Documents" / "PM0"
+
+
+def upstream_logs_path() -> Path:
+    return Path.home() / ".proxmark3" / "logs"
+
+
+class App:
+    def __init__(self, *, discover: Callable = discover_usb, client=None, config=None,
+                 theme_file=None, workspace=None, bundle_dirs=None):
+        self.discover = discover
+        self.client = client if client is not None else find_client()
+        self.config = Path(config) if config is not None else config_path()
+        self.theme_file = Path(theme_file) if theme_file is not None else settings_path()
+        self.theme: Theme = load_theme(self.theme_file)
+        self.workspace = Path(workspace) if workspace is not None else workspace_path()
+        self.bundle_dirs = (tuple(Path(path) for path in bundle_dirs) if bundle_dirs is not None
+                            else (self.workspace / "updates", Path.home() / "Downloads"))
+        if not self.bundle_dirs:
+            raise ValueError("At least one local bundle folder is required")
+        self.endpoints = load_endpoints(self.config)
+        self.scanned = []
+        self.connections: list[Connection] = []
+        self.active: Connection | None = None
+        self.menu_index = 0
+        self.row_index = 0
+        self.screen = "home"
+        self.previous_screen = "home"
+        self.output_title = ""
+        self.output_text = ""
+        self.output_lines: list[str] = []
+        self.scroll = 0
+        self.entry = ""
+        self.entry_kind = ""
+        self.entry_back = "catalog_detail"
+        self.pending_pair_address = None
+        self.bridge: BwmBridge | None = None
+        self.catalog = None
+        self.catalog_query = ""
+        self.catalog_entries = []
+        self.selected_command = None
+        self.terminal = None
+        self.terminal_port = None
+        self.terminal_screen = None
+        self.console_scroll = 0
+        self.key_activity = KeyActivity()
+        self.key_row = 0
+        self.flash_plan = None
+        self.pending_flash_choice = None
+        self.flash_session = None
+        self.flash_log = ""
+        self.flash_log_path = None
+        self.verify_connections = []
+        self.pending_bootloader = None
+        self.pending_verify_port = None
+        self.pending_start_port = None
+        self.pending_start_serial = None
+        self.pending_start_generation = None
+        self.confirm_target = None
+        self.staged_sha = None
+        self.graphics = None
+        self.graph = None
+        self.picture = None
+        self.graph_start = 0
+        self.graph_span = None
+        self.channel = "master"
+        self.busy = False
+        self.results: Queue = Queue()
+        self.done = False
+        self.file_dir = self.workspace
+        self.file_root = self.workspace
+        self.bundle_entries: list[Path] = []
+        self.capture_path: Path | None = None
+        self.capture_stream = None
+        self.capture_bytes = 0
+        self.refresh()
+        try:
+            from .flash_process import active_flash_workers
+
+            active_flash = active_flash_workers()
+        except (OSError, PermissionError):
+            active_flash = ()
+        if active_flash:
+            self._show_output(
+                "Flash still running",
+                "A previous firmware write is still active. Keep the Proxmark and Cardputer powered; "
+                "do not start another flash. Supervisor log: " + str(active_flash[0] / "events.jsonl") +
+                ". After it finishes, reconnect and check hw version and hw status in Console.",
+                back="home",
+            )
+
+    def refresh(self) -> None:
+        previous = self.active.port if self.active else None
+        usb = list(self.discover())
+        saved = [Connection(port, port, port.split(":", 1)[0].lower()) for port in self.endpoints]
+        scanned = [choice for item in self.scanned
+                   for choice in bluetooth_connection_choices(item)
+                   if choice.port not in self.endpoints]
+        bridge = getattr(self, "bridge", None)
+        transient = [bridge.connection] if bridge is not None and bridge.alive else []
+        self.connections = usb + saved + scanned + transient
+        self.active = next((item for item in self.connections if item.port == previous), None)
+
+    def _screen(self, name: str, index: int = 0) -> None:
+        self.screen = name
+        self.row_index = index
+        self.scroll = 0
+        if name == "console":
+            self.console_scroll = 0
+
+    def _show_output(self, title: str, body: str, *, back: str = "home") -> None:
+        self.previous_screen = back
+        self.output_title, self.output_text = title, body
+        measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+        self.output_lines = _wrap(measure, body, 300)
+        self._screen("output")
+
+    def _task(self, kind: str, action: Callable) -> None:
+        if self.busy:
+            return
+        self.busy = True
+
+        def worker():
+            try:
+                self.results.put((kind, action(), None))
+            except Exception as exc:
+                self.results.put((kind, None, str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _close_terminal(self) -> None:
+        if self.terminal is not None:
+            self.terminal.close()
+        self.terminal = None
+        self.terminal_port = None
+        self.terminal_screen = None
+        self.console_scroll = 0
+        self.key_activity.reset()
+        self.key_row = 0
+
+    def close(self) -> None:
+        self._close_terminal()
+        self._stop_console_capture()
+        if self.bridge is not None:
+            self.bridge.stop()
+            self.bridge = None
+        if self.flash_session is not None:
+            self.flash_session.close()
+            self.flash_session = None
+        if self.graphics is not None:
+            self.graphics.close()
+            self.graphics = None
+
+    def _start_console_capture(self) -> Path:
+        directory = self.workspace / "captures"
+        if directory.is_symlink():
+            raise OSError("The capture directory must not be a symbolic link")
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        directory.chmod(0o700)
+        filename = f"console-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:8]}.log"
+        path = directory / filename
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            self.capture_stream = os.fdopen(descriptor, "wb", buffering=0)
+        except Exception:
+            os.close(descriptor)
+            path.unlink(missing_ok=True)
+            raise
+        self.capture_path = path
+        self.capture_bytes = 0
+        return path
+
+    def _stop_console_capture(self) -> Path | None:
+        stream = self.capture_stream
+        self.capture_stream = None
+        if stream is not None:
+            stream.close()
+        return self.capture_path
+
+    def _capture_console_output(self, value: str) -> str | None:
+        if self.capture_stream is None:
+            return None
+        data = value.encode("utf-8")
+        if self.capture_bytes + len(data) > MAX_CONSOLE_CAPTURE_BYTES:
+            self._stop_console_capture()
+            return "Raw capture reached its 32 MiB limit and stopped. The saved file remains in Files > captures."
+        try:
+            view = memoryview(data)
+            while view:
+                written = self.capture_stream.write(view)
+                if written is None or written <= 0:
+                    raise OSError("Console capture write made no progress")
+                view = view[written:]
+        except OSError as exc:
+            self._stop_console_capture()
+            return f"Raw capture stopped because the file could not be written: {exc}"
+        self.capture_bytes += len(data)
+        return None
+
+    def _ensure_terminal(self) -> bool:
+        if not self.client:
+            self._show_output("Client missing", "Install a verified PM0 upstream bundle, then reopen the app.")
+            return False
+        port = self.active.port if self.active else None
+        if self.terminal is not None and self.terminal_port == port and self.terminal.alive:
+            return True
+        self._close_terminal()
+        try:
+            from .terminal import TerminalScreen, TerminalSession
+            from .graphics import GraphicsServer, default_socket_path
+
+            self.workspace.mkdir(parents=True, exist_ok=True)
+            if self.graphics is None:
+                self.graphics = GraphicsServer(default_socket_path()).start()
+            self.terminal_screen = TerminalScreen(cols=50, rows=8)
+            self.terminal = TerminalSession.for_client(
+                self.client, port, cwd=self.workspace,
+                env={"PM0_GRAPH_SOCKET": str(self.graphics.path)},
+                cols=50, rows=8,
+            )
+            self.terminal.start()
+            self.terminal_port = port
+            return True
+        except Exception as exc:
+            self._close_terminal()
+            self._show_output("Connection failed", str(exc))
+            return False
+
+    def _run_command(self, command: str) -> None:
+        if self._ensure_terminal():
+            try:
+                self.key_activity.reset(command)
+                self.key_row = 0
+                self.terminal.send_line(command)
+                self._screen("key_activity" if self.key_activity.snapshot() is not None else "console")
+            except Exception as exc:
+                self.key_activity.reset()
+                self._show_output("Command failed", str(exc))
+
+    def _open_catalog(self) -> None:
+        if self.catalog is not None:
+            self._apply_catalog_query()
+            self._screen("catalog")
+            return
+        if not self.client:
+            self._show_output("Client missing", "Install a verified PM0 upstream bundle to browse its commands.")
+            return
+        self._show_output("Command catalog", "Reading the selected upstream client's command help and scripts…")
+
+        def load():
+            from .catalog import build_catalog, load_catalog
+
+            source = self.client.parent.parent
+            cached = source / "pm0-catalog.json"
+            return load_catalog(cached, source) if cached.is_file() else build_catalog(self.client, source)
+
+        self._task("catalog", load)
+
+    def _apply_catalog_query(self) -> None:
+        if self.catalog is None:
+            self.catalog_entries = []
+        elif self.catalog_query:
+            self.catalog_entries = self.catalog.search(self.catalog_query, limit=len(self.catalog.entries))
+        else:
+            self.catalog_entries = list(self.catalog.entries)
+
+    def _scan_bluetooth(self) -> None:
+        self._show_output("Bluetooth scan", "Scanning for BlueShark and PM5 BWM…")
+        self._task("bluetooth", scan_bluetooth)
+
+    def _stop_bridge(self) -> None:
+        bridge = self.bridge
+        if bridge is None:
+            return
+        endpoint = bridge.connection.port if bridge.port is not None else None
+        if endpoint is not None and self.terminal_port == endpoint:
+            self._close_terminal()
+        bridge.stop()
+        self.bridge = None
+        if endpoint is not None and self.active is not None and self.active.port == endpoint:
+            self.active = None
+        self.refresh()
+        original = f"ble:{bridge.address}"
+        if self.active is None:
+            self.active = next((item for item in self.connections if item.port == original), None)
+
+    def _start_bridge(self, address: str) -> None:
+        if not self.client:
+            self._show_output("Bridge unavailable", "Install a pinned upstream client first.", back="devices")
+            return
+        if self.busy:
+            return
+        self._stop_bridge()
+        self._close_terminal()
+        bridge = BwmBridge(self.client, address)
+        self.bridge = bridge
+        self._show_output("Starting BWM bridge", "Connecting the selected BWM over BLE and opening a local-only TCP endpoint…", back="devices")
+        self._task("bridge_start", bridge.start)
+
+    def _start_update(self, archive: Path | None = None) -> None:
+        self._close_terminal()
+        if archive is None:
+            detail = f"Fetching a verified {self.channel} bundle. Firmware will not be flashed."
+        else:
+            detail = f"Checking local {archive.name} and its SHA-256 sidecar. Firmware will not be flashed."
+        self._show_output("Updating client", detail, back="updates")
+
+        def action():
+            from . import updater
+
+            return updater.update(channel=self.channel) if archive is None else updater.update(bundle_path=archive)
+
+        self._task("update", action)
+
+    def _prepare_flash(self, choice) -> None:
+        if not self.active or not self.client:
+            self._show_output("Flash unavailable", "Connect a device and install a matching upstream bundle first.", back="flash")
+            return
+        if (self.active.kind == "bridge" or
+                (self.bridge is not None and self.bridge.alive
+                 and self.active.port == self.bridge.connection.port)):
+            self._show_output("Select a direct link", "The optional BLE bridge is for commands. Select USB or the direct ble: endpoint for guided flashing.", back="flash")
+            return
+        _, model, mode, first = choice
+        port, client = self.active.port, Path(self.client)
+        if model == "bwm":
+            from .updater import active_bundle
+
+            bundle = active_bundle()
+            if (bundle is not None and bundle.client.resolve() == client.resolve()
+                    and not bundle.manifest["profiles"]["pm5"].get("bwm")):
+                self._show_output("BWM image unavailable",
+                                  "This upstream release has no bundled BWM firmware image. "
+                                  "Activate a verified master bundle for guided BWM upgrade.", back="flash")
+                return
+        self._close_terminal()
+        self._show_output("Flash preflight", "Checking the active bundle and probing live hw version…", back="flash")
+
+        def action():
+            from .flash import prepare_flash, prepare_bwm_upgrade, probe_bwm_status, probe_device
+            from .updater import active_bundle
+
+            bundle = active_bundle()
+            if bundle is None or bundle.client.resolve() != client.resolve():
+                raise RuntimeError("Flashing requires the selected client from a verified PM0 bundle")
+            legacy_bundle = bundle if model == "rdv4" and bundle.legacy_rdv4_probe is not None else None
+            evidence = (probe_device(client, port, legacy_rdv4_bundle=legacy_bundle)
+                        if legacy_bundle is not None else probe_device(client, port))
+            if model == "bwm":
+                return prepare_bwm_upgrade(bundle.path, port, evidence, probe_bwm_status(client, port))
+            return prepare_flash(bundle.path, model, port, mode, evidence, first_flash=first)
+
+        self._task("flash_plan", action)
+
+    def _select_start_port(self) -> None:
+        self.verify_connections = [item for item in self.discover() if item.kind == "usb"]
+        if not self.verify_connections:
+            self._show_output("Bootloader not found", "Reconnect the device in bootloader mode, then try again.", back="flash_confirm")
+            return
+        original_port = self.flash_plan.port if self.flash_plan else None
+        index = next((i for i, item in enumerate(self.verify_connections)
+                      if item.port == original_port), 0)
+        self._screen("flash_start_select", index)
+
+    def _start_flash(self, port: str, *, confirmed_same_device: bool = False) -> None:
+        if self.flash_plan is None:
+            return
+        from .flash import revalidate_flash_start
+
+        plan = self.flash_plan
+        self._show_output("Final flash check", "Checking the selected device and all firmware hashes before writing…", back="flash")
+        kind = "flash_start_confirmed" if confirmed_same_device else "flash_start_check"
+        self._task(kind, lambda: revalidate_flash_start(plan, port))
+
+    def _launch_flash(self, plan) -> None:
+        try:
+            from .flash import run_flash
+
+            self.flash_plan = plan
+            self.workspace.mkdir(parents=True, exist_ok=True)
+            self.flash_log = ""
+            self.flash_log_path = self.workspace / ("flash-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".log")
+            self.flash_log_path.write_text(
+                f"PM0 flash: {self.flash_plan.model} {self.flash_plan.mode}\n"
+                f"Upstream SHA: {self.flash_plan.bundle.sha}\n"
+                f"Endpoint: {self.flash_plan.port}\n\n", encoding="utf-8")
+            self.flash_session = run_flash(self.flash_plan)
+            self.flash_session.start()
+            self._show_output("Flashing", "Detached supervisor is checking the bundle and live device before writing. "
+                              "Follow displayed prompts. Keep USB and external power connected.", back="flash")
+            self.screen = "flash_progress"
+        except Exception as exc:
+            self._show_output("Flash failed", str(exc), back="flash")
+
+    def _record_flash_output(self, value: str) -> None:
+        self.flash_log = (self.flash_log + value)[-12000:]
+        if self.flash_log_path is not None:
+            try:
+                with self.flash_log_path.open("a", encoding="utf-8") as handle:
+                    handle.write(value)
+            except OSError:
+                self.flash_log_path = None
+
+    def _select_reconnect_port(self) -> None:
+        self.verify_connections = [item for item in self.discover() if item.kind == "usb"]
+        if not self.verify_connections:
+            self._show_output("Reconnect device", "No USB serial candidate is present. Reconnect in bootloader mode and retry.", back="flash_progress")
+            return
+        index = next((i for i, item in enumerate(self.verify_connections)
+                      if item.port == self.flash_session.active_port), 0)
+        self._screen("flash_reconnect_select", index)
+
+    def _continue_flash(self, port: str) -> None:
+        if self.flash_session is None or self.flash_session.state != "awaiting_reconnect":
+            return
+        from .flash import probe_bootloader
+
+        self._show_output("Checking reconnect", "Checking the selected USB port in bootloader mode…", back="flash")
+        self.screen = "flash_progress"
+        self._task("flash_reconnect", lambda: probe_bootloader(port))
+
+    def _confirm_reconnect(self) -> None:
+        if self.pending_bootloader is None or self.busy:
+            return
+        from .flash import probe_bootloader
+
+        port = self.pending_bootloader.port
+        self._show_output("Final reconnect check", "Checking USB identity again before the next image…", back="flash_progress")
+        self._task("flash_reconnect_confirmed", lambda: probe_bootloader(port))
+
+    def _select_verify_port(self) -> None:
+        if self.flash_plan is None:
+            return
+        current_port = self.flash_session.active_port if self.flash_session else self.flash_plan.port
+        if not current_port.startswith("/dev/"):
+            self._verify_flash(current_port)
+            return
+        self.verify_connections = [item for item in self.discover() if item.kind == "usb"]
+        if not self.verify_connections:
+            self._show_output("Reconnect device", "No USB serial candidate is present. Reconnect the flashed device, then select verification again.", back="flash")
+            self.screen = "flash_verify_pending"
+            return
+        index = next((i for i, item in enumerate(self.verify_connections)
+                      if item.port == current_port), 0)
+        self._screen("flash_verify_select", index)
+
+    def _request_verify(self, port: str) -> None:
+        if self.flash_plan is None or not port.startswith("/dev/"):
+            self._verify_flash(port)
+            return
+        identity = probe_usb_identity(port)
+        original = self.flash_plan.evidence.usb_serial
+        if original and identity.serial:
+            if original != identity.serial:
+                self._show_output("Different USB device", "The reconnected USB serial differs from the flashed device.", back="flash_verify_pending")
+                return
+            self._verify_flash(port)
+            return
+        self.pending_verify_port = port
+        self.confirm_target = "verify"
+        body = (f"Original: {self.flash_plan.evidence.usb_product or 'Unknown product'} "
+                f"/ {original or 'no serial'}\n"
+                f"Reconnected: {identity.product or 'Unknown product'} / {identity.serial or 'no serial'}\n\n"
+                "I confirm this is the same physical Proxmark. Press Enter to proceed or Esc to cancel.")
+        self._show_output("Confirm device identity", body, back="flash_verify_pending")
+        self.screen = "flash_same_device_confirm"
+
+    def _verify_flash(self, port: str, *, confirmed_same_device: bool = False) -> None:
+        if self.flash_plan is None:
+            return
+        if self.flash_session is None:
+            return
+        job = self.flash_session
+        self._show_output("Verifying device", "Waiting for the reconnected device to answer hw version and hw status…", back="flash")
+        self._task("flash_verify", lambda: job.verify_after_reconnect(port, confirmed_same_device=confirmed_same_device))
+
+    def _activate_staged(self, *, offline: bool = False) -> None:
+        from . import updater
+
+        sha = self.staged_sha
+        if sha is None:
+            candidates = updater.staged_candidates()
+            if candidates:
+                sha = candidates[0][0]
+        if sha is None:
+            self._show_output("No staged client", "Check and stage a verified upstream bundle first.", back="updates")
+            return
+        if not offline and self.active is None:
+            self._show_output("Offline activation", "No Proxmark is selected for a live handshake. Press Enter to select the staged client offline, or Esc to cancel.", back="updates")
+            self.screen = "offline_activate_confirm"
+            self.staged_sha = sha
+            return
+        port = None if offline else self.active.port
+        self._close_terminal()
+        self._show_output("Activating client", "Testing the staged client with hw version…" if port else "Selecting the staged client offline…", back="updates")
+        self._task("activate", lambda: updater.activate_bundle(sha, port=port, explicit=offline))
+
+    def tick(self) -> bool:
+        changed = False
+        try:
+            while True:
+                kind, value, error = self.results.get_nowait()
+                self.busy = False
+                changed = True
+                if error:
+                    if kind == "bridge_start":
+                        self._stop_bridge()
+                    if kind == "flash_start_confirmed":
+                        self.pending_start_port = None
+                        self.pending_start_serial = None
+                        self.pending_start_generation = None
+                    back = ("flash_verify_pending" if kind == "flash_verify" else
+                            "flash_progress" if kind.startswith("flash_reconnect") else
+                            "flash" if kind.startswith("flash_") else
+                            "updates" if kind in {"update", "activate"} else
+                            "devices" if kind in {"bluetooth", "pair", "pair_bwm", "bridge_start"} else "home")
+                    self._show_output(kind.replace("_", " ").title(), error, back=back)
+                elif kind == "catalog":
+                    self.catalog = value
+                    self._apply_catalog_query()
+                    self._screen("catalog")
+                elif kind == "bluetooth":
+                    self.scanned = value
+                    self.refresh()
+                    self._show_output("Bluetooth scan", f"Found {len(value)} device(s). Open Connections to select one.", back="devices")
+                elif kind in {"pair", "pair_bwm"}:
+                    if value.paired:
+                        endpoint = f"{'ble' if kind == 'pair_bwm' else 'bt'}:{value.address}"
+                        if endpoint not in self.endpoints:
+                            self.endpoints.append(endpoint)
+                            save_endpoints(self.config, self.endpoints)
+                        self.refresh()
+                        self.active = next((item for item in self.connections if item.port == endpoint), self.active)
+                    self.pending_pair_address = None
+                    self._show_output("BWM BLE pairing" if kind == "pair_bwm" else "BlueShark pairing",
+                                      value.detail, back="devices")
+                elif kind == "bridge_start":
+                    if self.bridge is None or not self.bridge.alive or value.port != self.bridge.connection.port:
+                        self._stop_bridge()
+                        self._show_output("BWM bridge stopped", "The bridge closed before the local endpoint became ready.", back="devices")
+                    else:
+                        self.refresh()
+                        self.active = next(item for item in self.connections if item.port == value.port)
+                        self._show_output("BWM bridge ready", "Commands now use a local-only BLE bridge. Return to Connections and press B on this bridge or its BWM to stop it. Guided flashing requires a direct USB or ble: link.", back="devices")
+                elif kind == "update":
+                    self.staged_sha = value
+                    self._show_output("Client staged", f"Verified upstream {str(value)[:12]} is ready. Select Activate staged to test it with the selected device. Firmware was not changed.", back="updates")
+                elif kind == "activate":
+                    self._close_terminal()
+                    self._stop_bridge()
+                    self.client = find_client()
+                    self.catalog = None
+                    self.catalog_entries = []
+                    self.selected_command = None
+                    self._show_output("Client activated", f"Selected upstream {value.sha[:12]}. Firmware was not changed.", back="updates")
+                elif kind == "flash_plan":
+                    self.flash_plan = value
+                    body = "\n".join((f"{value.model.upper()} · {value.mode} · {value.port}", *value.instructions,
+                                      "", "Up/Down review; Enter advances pages, then starts. Esc cancels."))
+                    self._show_output("Flash preflight", body, back="flash")
+                    self.screen = "flash_confirm"
+                elif kind in {"flash_start_check", "flash_start_confirmed"}:
+                    if value.needs_same_device_confirmation and kind != "flash_start_confirmed":
+                        self.pending_start_port = value.plan.port
+                        self.pending_start_serial = value.usb_serial
+                        self.pending_start_generation = value.usb_generation
+                        body = (f"Original: {self.flash_plan.evidence.usb_product or 'Unknown product'} "
+                                f"/ {self.flash_plan.evidence.usb_serial or 'no serial'}\n"
+                                f"Bootloader/current: {value.usb_product or 'Unknown product'} "
+                                f"/ {value.usb_serial or 'no serial'}\n\n"
+                                "I confirm this is the same physical Proxmark. Press Enter to recheck and flash, or Esc to cancel.")
+                        self._show_output("Confirm flash target", body, back="flash_confirm")
+                        self.screen = "flash_start_same_device_confirm"
+                    else:
+                        if (kind == "flash_start_confirmed" and self.pending_start_port
+                                and (value.plan.port != self.pending_start_port
+                                     or value.usb_serial != self.pending_start_serial
+                                     or value.usb_generation != self.pending_start_generation)):
+                            self._show_output("USB identity changed", "The USB endpoint, serial, or enumeration changed during final confirmation. Reprepare the flash plan.", back="flash")
+                            self.pending_start_port = None
+                            self.pending_start_serial = None
+                            self.pending_start_generation = None
+                            continue
+                        self.pending_start_port = None
+                        self.pending_start_serial = None
+                        self.pending_start_generation = None
+                        self._launch_flash(value.plan)
+                elif kind == "flash_reconnect":
+                    from .flash import requires_same_device_confirmation
+
+                    original = self.flash_plan.evidence.usb_serial
+                    try:
+                        needs_confirmation = requires_same_device_confirmation(
+                            self.flash_session.active_usb_generation, value)
+                    except Exception as exc:
+                        self._show_output("Reconnect blocked", str(exc), back="flash_progress")
+                        continue
+                    if needs_confirmation or not original or not value.serial:
+                        self.pending_bootloader = value
+                        self.confirm_target = "reconnect"
+                        body = (f"Original: {self.flash_plan.evidence.usb_product or 'Unknown product'} "
+                                f"/ {original or 'no serial'}\n"
+                                f"Bootloader: {value.product} / {value.serial or 'no serial'}\n\n"
+                                "USB reconnection could not be proved automatically. I confirm this is the same physical Proxmark. Press Enter to recheck and continue, or Esc to cancel.")
+                        self._show_output("Confirm device identity", body, back="flash_progress")
+                        self.screen = "flash_same_device_confirm"
+                    else:
+                        self._resume_flash(value)
+                elif kind == "flash_reconnect_confirmed":
+                    earlier = self.pending_bootloader
+                    self.pending_bootloader = None
+                    if (earlier is None or value.port != earlier.port
+                            or value.serial != earlier.serial
+                            or value.usb_generation != earlier.usb_generation):
+                        self._show_output("USB identity changed", "The USB identity changed during final confirmation. Select the reconnected device again.", back="flash_progress")
+                    else:
+                        self._resume_flash(value, confirmed_same_device=True)
+                elif kind == "flash_verify":
+                    plan = self.flash_session.plan
+                    is_bwm = plan.mode == "bwm"
+                    is_pm5_core = plan.model == "pm5" and plan.mode in {"fullimage", "both"}
+                    if is_pm5_core:
+                        def check(name, matched):
+                            result = "matched" if matched is True else "different" if matched is False else "unproved"
+                            return f"{name}: {result}"
+
+                        components = ([check("Bootrom", value.bootrom_match)] if plan.mode == "both" else [])
+                        components += [check("OS", value.os_match), check("FPGA", value.fpga_match),
+                                       check("BWM", value.bwm_match)]
+                        core_verified = (value.os_match is True and value.fpga_match is True
+                                         and (plan.mode != "both" or value.bootrom_match is True))
+                        title = ("PM5 verified" if value.complete else
+                                 "PM5 core verified" if core_verified and value.bwm_deferred else
+                                 "PM5 checks incomplete")
+                        detail = "Live hw version and hw status after flashing:\n" + "\n".join(components)
+                        if value.bwm_deferred and value.bwm_match is not True:
+                            if plan.bundle.manifest["profiles"]["pm5"].get("bwm"):
+                                detail += ("\nBWM upgrade was deferred. Reinstall and charge the module above 50%, "
+                                           "then use Flash device > BWM module upgrade.")
+                            else:
+                                detail += ("\nThis upstream release has no bundled BWM firmware image. "
+                                           "Use a master bundle for guided BWM upgrade after charging above 50%.")
+                        elif value.bwm_match is not True:
+                            detail += "\nCheck BWM charge and run its separate guided upgrade if needed."
+                        if value.fpga_match is not True:
+                            detail += "\nInspect the FPGA result in hw version and the flash log."
+                    elif value.revision_match is True:
+                        title = ("RDV4 OS verified; bootrom unchanged" if getattr(plan, "legacy_fullimage", False) else
+                                 "BWM verified" if is_bwm else "Firmware verified")
+                        detail = (f"Live hw version and hw status responded on {value.port}; the OS revision matches the pinned fullimage. The bootrom was not written."
+                                  if getattr(plan, "legacy_fullimage", False) else
+                                  f"Live hw status on {value.port} reports the BWM image version in the pinned bundle."
+                                  if is_bwm else
+                                  f"Live hw version and hw status responded on {value.port}; the reported revision matches the pinned bundle.")
+                    elif value.revision_match is False:
+                        title = ("RDV4 OS revision mismatch" if getattr(plan, "legacy_fullimage", False) else
+                                 "BWM version mismatch" if is_bwm else "Revision mismatch")
+                        detail = (f"The BWM version reported on {value.port} differs from the bundled image. Inspect hw status before retrying."
+                                  if is_bwm else
+                                  f"The device responded on {value.port}, but its reported revision differs from the pinned bundle. "
+                                  "Inspect hw version before using or retrying the device. "
+                                  + ("The bootrom was not written." if getattr(plan, "legacy_fullimage", False) else ""))
+                    else:
+                        title = "Verification incomplete"
+                        detail = (f"The BWM version on {value.port} could not be proved from hw status. Compare the running version with the bundled image."
+                                  if is_bwm else
+                                  f"The device responded on {value.port}, but the upstream output did not prove the pinned revision. "
+                                  "Compare the running version with the intended image before accepting this flash.")
+                    self._show_output(title, detail, back="flash")
+                    self.flash_session.close()
+                    self.flash_session = None
+        except Empty:
+            pass
+        if self.bridge is not None and self.bridge.ready and not self.bridge.alive:
+            self._stop_bridge()
+            self._show_output("BWM bridge disconnected", "The BLE bridge lost its device connection. Select the BWM again or use direct ble:.", back="devices")
+            changed = True
+        if self.terminal is not None:
+            capture_error = None
+            for event in self.terminal.poll():
+                changed = True
+                if event.kind == "output":
+                    capture_error = self._capture_console_output(event.text) or capture_error
+                    self.key_activity.feed(event.text)
+                    if self.terminal_screen is not None:
+                        previous_scroll_count = self.terminal_screen.scroll_count
+                        self.terminal_screen.feed(event.text)
+                        if self.console_scroll:
+                            moved = self.terminal_screen.scroll_count - previous_scroll_count
+                            self.console_scroll = min(len(self.terminal_screen.history), self.console_scroll + moved)
+                elif event.kind == "exit":
+                    self.terminal_port = None
+            if capture_error:
+                self._show_output("Raw capture stopped", capture_error, back="console")
+        if self.flash_session is not None:
+            for event in self.flash_session.poll():
+                changed = True
+                if event.kind == "output":
+                    self._record_flash_output(event.text)
+                    self._show_output("Flashing", self.flash_log, back="flash")
+                    self.screen = "flash_progress"
+                elif event.kind == "awaiting_reconnect":
+                    self._show_output("Reconnect required", self.flash_log + "\n\n" + event.text +
+                                      "\nPress Enter to choose the same device's USB port.", back="flash")
+                    self.screen = "flash_progress"
+                elif event.kind in {"awaiting_verification", "awaiting_verification_unknown", "failure"}:
+                    unknown = event.kind == "awaiting_verification_unknown"
+                    title = ("BWM result unconfirmed" if unknown else
+                             "Flash command finished" if event.kind == "awaiting_verification" else
+                             "Flash command failed")
+                    guidance = ("\nReconnect the PM5 and press Enter to read hw status. "
+                                "Check the running BWM version before retrying."
+                                if unknown else
+                                "\nReconnect the device and press Enter to check hw version and hw status."
+                                if event.kind == "awaiting_verification" else "")
+                    self._show_output(title, self.flash_log + "\n\n" + event.text + guidance, back="flash")
+                    if event.kind != "failure":
+                        self.screen = "flash_verify_pending"
+                    else:
+                        self.flash_session.close()
+                        self.flash_session = None
+        if self.graphics is not None:
+            for event in self.graphics.poll():
+                changed = True
+                if event.kind == "graph":
+                    self.graph = event.graph
+                    self.graph_start, self.graph_span = 0, None
+                    self._screen("graph")
+                elif event.kind == "picture":
+                    self.picture = event.picture
+                    self._screen("picture")
+                elif event.kind == "hide_graph":
+                    self.graph = None
+                    if self.screen == "graph":
+                        self._screen("console")
+                elif event.kind in {"hide_pictures", "clear_pictures"}:
+                    self.picture = None
+                    if self.screen == "picture":
+                        self._screen("console")
+        return changed
+
+    def _resume_flash(self, bootloader, *, confirmed_same_device: bool = False) -> None:
+        try:
+            self.flash_session.continue_after_reconnect(bootloader=bootloader,
+                                                        confirmed_same_device=confirmed_same_device)
+            self._show_output("Flashing", "Reconnected device checked. Starting the next firmware image…", back="flash")
+            self.screen = "flash_progress"
+        except Exception as exc:
+            self._show_output("Reconnect blocked", str(exc), back="flash_progress")
+
+    def handle(self, key: Key) -> None:
+        if self.screen.startswith("entry_"):
+            self._handle_entry(key)
+            return
+        if self.screen == "console":
+            self._handle_console(key)
+            return
+        if self.screen == "key_activity":
+            snapshot = self.key_activity.snapshot()
+            key_count = len(snapshot.keys) if snapshot is not None else 0
+            if key == "ESC":
+                self._screen("console")
+            elif key == "CTRL_C" and self.terminal is not None and self.terminal.alive:
+                self.terminal.interrupt()
+            elif key in {"UP", "DOWN", "LEFT", "RIGHT", "PAGEUP", "PAGEDOWN"}:
+                step = 2 if key in {"LEFT", "RIGHT", "PAGEUP", "PAGEDOWN"} else 1
+                direction = -1 if key in {"UP", "LEFT", "PAGEUP"} else 1
+                self.key_row = max(0, min(max(0, key_count - 1), self.key_row + direction * step))
+            return
+        if self.screen == "flash_progress":
+            if self.flash_session is None:
+                return
+            if key == "ENTER" and not self.busy:
+                if self.flash_session.state == "awaiting_reconnect":
+                    self._select_reconnect_port()
+                elif self.flash_session.state == "running" and self.flash_session.awaiting_prompt:
+                    try:
+                        self.flash_session.send("\n")
+                    except (OSError, RuntimeError) as exc:
+                        self._show_output("Flash prompt unavailable", str(exc), back="flash_progress")
+                        self.screen = "flash_progress"
+                elif self.flash_session.state == "running":
+                    self._show_output("Flashing", self.flash_log +
+                                      "\n\nWait for the upstream confirmation prompt. Keep device and Cardputer power connected.",
+                                      back="flash")
+                    self.screen = "flash_progress"
+            elif key == "CTRL_C":
+                if self.flash_session.state == "running" and self.flash_session.awaiting_prompt:
+                    try:
+                        self.flash_session.interrupt()
+                    except (OSError, RuntimeError) as exc:
+                        self._show_output("Flash prompt unavailable", str(exc), back="flash_progress")
+                        self.screen = "flash_progress"
+                        return
+                    self._show_output("Flash cancelled", "The upstream confirmation was declined. Check device state before retrying.", back="flash")
+                    self.flash_session.close()
+                    self.flash_session = None
+                elif self.flash_session.state == "running":
+                    self._show_output("Flashing", self.flash_log +
+                                      "\n\nThe flasher is running. Keep device and Cardputer power connected until it finishes.",
+                                      back="flash")
+                    self.screen = "flash_progress"
+                else:
+                    self.flash_session.interrupt()
+                    self._show_output("Flash cancelled", "No firmware image is being written. Check device state before retrying.", back="flash")
+                    self.flash_session.close()
+                    self.flash_session = None
+            return
+        if self.screen == "flash_verify_pending":
+            if key == "ENTER" and not self.busy:
+                self._select_verify_port()
+            elif key == "ESC":
+                self._screen("flash")
+            return
+        if self.screen == "flash_same_device_confirm":
+            if key == "ESC":
+                self.pending_bootloader = None
+                self._screen("flash_progress" if self.confirm_target == "reconnect" else "flash_verify_pending")
+            elif key == "ENTER":
+                if self.confirm_target == "reconnect" and self.pending_bootloader is not None:
+                    self._confirm_reconnect()
+                elif self.confirm_target == "verify" and self.pending_verify_port:
+                    self._verify_flash(self.pending_verify_port, confirmed_same_device=True)
+                    self.pending_verify_port = None
+            return
+        if self.screen == "flash_start_same_device_confirm":
+            if key == "ESC":
+                self.pending_start_port = None
+                self.pending_start_serial = None
+                self.pending_start_generation = None
+                self._screen("flash_confirm")
+            elif key == "ENTER" and self.pending_start_port and not self.busy:
+                self._start_flash(self.pending_start_port, confirmed_same_device=True)
+            return
+        if self.screen in {"graph", "picture"}:
+            if key == "ESC":
+                self._screen("console")
+            elif self.screen == "graph" and self.graph is not None:
+                count = len(self.graph.samples)
+                span = self.graph_span or count
+                if key == "LEFT":
+                    self.graph_start = max(0, self.graph_start - max(1, span // 4))
+                elif key == "RIGHT":
+                    self.graph_start = min(max(0, count - span), self.graph_start + max(1, span // 4))
+                elif key == "UP":
+                    self.graph_span = max(32, span // 2)
+                    self.graph_start = min(self.graph_start, max(0, count - self.graph_span))
+                elif key == "DOWN":
+                    self.graph_span = min(count, span * 2)
+                    self.graph_start = min(self.graph_start, max(0, count - self.graph_span))
+            return
+        key = navigation(key)
+        if self.screen == "home":
+            if key == "ESC":
+                self.done = True
+            elif key == "UP":
+                self.menu_index = (self.menu_index - 1) % len(MENU)
+            elif key == "DOWN":
+                self.menu_index = (self.menu_index + 1) % len(MENU)
+            elif key == "ENTER":
+                item = MENU[self.menu_index]
+                if item == "Connections":
+                    self.refresh()
+                    self._screen("devices")
+                elif item == "All commands":
+                    self._open_catalog()
+                elif item == "Console":
+                    if self._ensure_terminal():
+                        self._screen("console")
+                elif item == "Key activity":
+                    self._screen("key_workflows")
+                elif item == "Quick actions":
+                    self._screen("quick")
+                elif item == "Flash device":
+                    self._screen("flash")
+                elif item == "Updates":
+                    self._screen("updates")
+                elif item == "Files":
+                    self.file_dir = self.workspace
+                    self.file_root = self.workspace
+                    self._screen("files")
+                elif item == "Raw console capture":
+                    if self.capture_stream is None:
+                        try:
+                            path = self._start_console_capture()
+                            self._show_output("Raw capture on",
+                                              f"Saving subsequent console output to {path}. "
+                                              "The upstream client also writes its normal session logs under ~/.proxmark3/logs. "
+                                              "Return here to stop raw capture.", back="home")
+                        except OSError as exc:
+                            self._show_output("Raw capture unavailable", str(exc), back="home")
+                    else:
+                        path = self._stop_console_capture()
+                        self._show_output("Raw capture saved",
+                                          f"Saved {self.capture_bytes} bytes to {path}. "
+                                          "The upstream client continues its normal session logging.", back="home")
+                else:
+                    self._screen("themes", next((i for i, value in enumerate(THEMES) if value.key == self.theme.key), 0))
+        elif self.screen == "devices":
+            options = self._device_options()
+            if key == "ESC":
+                self._screen("home")
+            elif key == "UP":
+                self.row_index = (self.row_index - 1) % len(options)
+            elif key == "DOWN":
+                self.row_index = (self.row_index + 1) % len(options)
+            elif key == "ENTER":
+                if self.row_index < len(self.connections):
+                    selected = self.connections[self.row_index]
+                    found = next((item for item in self.scanned if selected.port.endswith(item.address)), None)
+                    if selected.kind == "bt" and found and not found.paired:
+                        self.pending_pair_address = found.address
+                        self.entry, self.entry_kind = "1234", "pin"
+                        self._screen("entry_pin")
+                    else:
+                        self._close_terminal()
+                        if (self.bridge is not None and self.bridge.alive
+                                and selected.port != self.bridge.connection.port):
+                            self._stop_bridge()
+                        self.active = selected
+                        if selected.port not in self.endpoints and selected.kind not in {"usb", "bridge"}:
+                            self.endpoints.append(selected.port)
+                            save_endpoints(self.config, self.endpoints)
+                        self._screen("home")
+                elif options[self.row_index] == "Scan Bluetooth":
+                    self._scan_bluetooth()
+                elif options[self.row_index] == "Refresh USB":
+                    self.refresh()
+                elif options[self.row_index] == "Use offline console":
+                    self._close_terminal()
+                    self._stop_bridge()
+                    self.active = None
+                    self._screen("home")
+                else:
+                    self.entry, self.entry_kind = "", "endpoint"
+                    self._screen("entry_endpoint")
+            elif key.char.lower() == "p" and self.row_index < len(self.connections):
+                selected = self.connections[self.row_index]
+                if selected.kind == "ble":
+                    self.pending_pair_address = selected.port[4:]
+                    self.entry, self.entry_kind = "123456", "bwm_passkey"
+                    self._screen("entry_pin")
+            elif key.char.lower() == "b" and self.row_index < len(self.connections):
+                selected = self.connections[self.row_index]
+                if (self.bridge is not None and self.bridge.alive
+                        and selected.port in {self.bridge.connection.port, f"ble:{self.bridge.address}"}):
+                    self._stop_bridge()
+                    self._show_output("BWM bridge stopped", "The local BLE bridge is closed.", back="devices")
+                elif selected.kind == "ble":
+                    self._start_bridge(selected.port[4:])
+            elif key.char.lower() == "d" and self.row_index < len(self.connections):
+                selected = self.connections[self.row_index]
+                if selected.port in self.endpoints:
+                    self.endpoints.remove(selected.port)
+                    save_endpoints(self.config, self.endpoints)
+                    self.refresh()
+            elif key.char.lower() == "i" and self.row_index < len(self.connections):
+                item = self.connections[self.row_index]
+                if item.kind == "usb":
+                    identity, access = probe_usb_identity(item.port), usb_access(item.port)
+                    self._show_output("USB identity", f"{identity.product or 'Unknown product'}\n{identity.model_hint} ({identity.confidence})\n{access.detail}", back="devices")
+        elif self.screen == "catalog":
+            if key == "ESC":
+                self._screen("home")
+            elif key == "UP" and self.catalog_entries:
+                self.row_index = (self.row_index - 1) % len(self.catalog_entries)
+            elif key == "DOWN" and self.catalog_entries:
+                self.row_index = (self.row_index + 1) % len(self.catalog_entries)
+            elif key.name in {"PAGEUP", "LEFT"} and self.catalog_entries:
+                self.row_index = max(0, self.row_index - 5)
+            elif key.name in {"PAGEDOWN", "RIGHT"} and self.catalog_entries:
+                self.row_index = min(len(self.catalog_entries) - 1, self.row_index + 5)
+            elif key == "ENTER" and self.catalog_entries:
+                self.selected_command = self.catalog_entries[self.row_index]
+                self._screen("catalog_detail")
+            elif key.char.lower() == "s":
+                self.entry, self.entry_kind = self.catalog_query, "search"
+                self._screen("entry_search")
+        elif self.screen == "catalog_detail":
+            if key == "ESC":
+                self._screen("catalog")
+            elif key == "ENTER" and self.selected_command:
+                self.entry, self.entry_kind = self.selected_command.command_line, "command"
+                self.entry_back = "catalog_detail"
+                self._screen("entry_command")
+            elif key == "UP":
+                self.scroll = max(0, self.scroll - 1)
+            elif key == "DOWN":
+                self.scroll += 1
+        elif self.screen == "key_workflows":
+            options = self._key_workflow_options()
+            if key == "ESC":
+                self._screen("home")
+            elif key == "UP":
+                self.row_index = (self.row_index - 1) % len(options)
+            elif key == "DOWN":
+                self.row_index = (self.row_index + 1) % len(options)
+            elif key == "ENTER":
+                if options[self.row_index][1] is None:
+                    self._screen("key_activity")
+                else:
+                    self.entry, self.entry_kind = options[self.row_index][1], "command"
+                    self.entry_back = "key_workflows"
+                    self._screen("entry_command")
+        elif self.screen == "quick":
+            if key == "ESC":
+                self._screen("home")
+            elif key == "UP":
+                self.row_index = (self.row_index - 1) % len(QUICK)
+            elif key == "DOWN":
+                self.row_index = (self.row_index + 1) % len(QUICK)
+            elif key == "ENTER":
+                self._run_command(QUICK[self.row_index][1])
+        elif self.screen == "flash":
+            if key == "ESC":
+                self._screen("home")
+            elif key == "UP":
+                self.row_index = (self.row_index - 1) % len(FLASH_CHOICES)
+            elif key == "DOWN":
+                self.row_index = (self.row_index + 1) % len(FLASH_CHOICES)
+            elif key == "ENTER":
+                choice = FLASH_CHOICES[self.row_index]
+                if (self.active and (self.active.kind == "bridge" or
+                                     (self.bridge is not None and self.bridge.alive
+                                      and self.active.port == self.bridge.connection.port))):
+                    self._prepare_flash(choice)
+                elif (self.active and choice[1:3] == ("pm5", "fullimage")
+                        and self.active.port.startswith(("ble:", "tcp:", "udp:"))):
+                    self.pending_flash_choice = choice
+                    self._show_output(
+                        "PM5 first USB setup",
+                        "Upstream requires the first full PM5 bootrom and fullimage flash over USB.\n\n"
+                        "Has this exact PM5 completed that first USB setup?\n\n"
+                        "Press Enter only if yes. Esc cancels.", back="flash")
+                    self.screen = "flash_wireless_prior_confirm"
+                else:
+                    self._prepare_flash(choice)
+        elif self.screen == "flash_wireless_prior_confirm":
+            if key == "ESC":
+                self.pending_flash_choice = None
+                self._screen("flash")
+            elif key == "ENTER" and self.pending_flash_choice is not None:
+                choice = self.pending_flash_choice
+                self.pending_flash_choice = None
+                self._prepare_flash(choice)
+        elif self.screen == "flash_confirm":
+            if key == "ESC":
+                self.flash_plan = None
+                self._screen("flash")
+            elif key == "UP":
+                self.scroll = max(0, self.scroll - 1)
+            elif key == "DOWN":
+                self.scroll = min(max(0, len(self.output_lines) - 8), self.scroll + 1)
+            elif key == "ENTER":
+                if self.flash_plan is not None:
+                    last_page = max(0, len(self.output_lines) - 8)
+                    if self.scroll < last_page:
+                        self.scroll = min(last_page, self.scroll + 8)
+                        return
+                    if self.flash_plan.mode in {"bootrom", "both"} or getattr(self.flash_plan, "legacy_fullimage", False):
+                        self._select_start_port()
+                    else:
+                        self._start_flash(self.flash_plan.port)
+        elif self.screen == "flash_start_select":
+            if key == "ESC":
+                self._screen("flash_confirm")
+            elif key == "UP" and self.verify_connections:
+                self.row_index = (self.row_index - 1) % len(self.verify_connections)
+            elif key == "DOWN" and self.verify_connections:
+                self.row_index = (self.row_index + 1) % len(self.verify_connections)
+            elif key == "ENTER" and self.verify_connections:
+                self._start_flash(self.verify_connections[self.row_index].port)
+        elif self.screen == "flash_verify_select":
+            if key == "ESC":
+                self._screen("flash_verify_pending")
+            elif key == "UP" and self.verify_connections:
+                self.row_index = (self.row_index - 1) % len(self.verify_connections)
+            elif key == "DOWN" and self.verify_connections:
+                self.row_index = (self.row_index + 1) % len(self.verify_connections)
+            elif key == "ENTER" and self.verify_connections:
+                self._request_verify(self.verify_connections[self.row_index].port)
+        elif self.screen == "flash_reconnect_select":
+            if key == "ESC":
+                self._screen("flash_progress")
+            elif key == "UP" and self.verify_connections:
+                self.row_index = (self.row_index - 1) % len(self.verify_connections)
+            elif key == "DOWN" and self.verify_connections:
+                self.row_index = (self.row_index + 1) % len(self.verify_connections)
+            elif key == "ENTER" and self.verify_connections:
+                self._continue_flash(self.verify_connections[self.row_index].port)
+        elif self.screen == "updates":
+            if key == "ESC":
+                self._screen("home")
+            elif key == "UP":
+                self.row_index = (self.row_index - 1) % len(UPDATE_OPTIONS)
+            elif key == "DOWN":
+                self.row_index = (self.row_index + 1) % len(UPDATE_OPTIONS)
+            elif key == "ENTER":
+                if self.row_index == 0:
+                    self.channel = CHANNELS[(CHANNELS.index(self.channel) + 1) % len(CHANNELS)]
+                elif self.row_index == 1:
+                    self._start_update()
+                elif self.row_index == 2:
+                    try:
+                        self.bundle_dirs[0].mkdir(parents=True, exist_ok=True)
+                    except OSError as exc:
+                        self._show_output("Local bundles unavailable", str(exc), back="updates")
+                    else:
+                        self.bundle_entries = self._local_bundles()
+                        self._screen("bundle_picker")
+                elif self.row_index == 3:
+                    self._activate_staged()
+                elif self.row_index == 4:
+                    try:
+                        from . import updater
+
+                        sha = updater.rollback()
+                        self._close_terminal()
+                        self.client = find_client()
+                        self.catalog = None
+                        self.catalog_entries = []
+                        self.selected_command = None
+                        self._show_output("Rollback", f"Selected {sha[:12]}. Firmware was not changed.", back="updates")
+                    except Exception as exc:
+                        self._show_output("Rollback", str(exc), back="updates")
+        elif self.screen == "bundle_picker":
+            bundles = self.bundle_entries
+            if key == "ESC":
+                self._screen("updates", 2)
+            elif key.char.lower() == "r":
+                self.bundle_entries = self._local_bundles()
+                self.row_index = min(self.row_index, max(0, len(self.bundle_entries) - 1))
+            elif key == "UP" and bundles:
+                self.row_index = (self.row_index - 1) % len(bundles)
+            elif key == "DOWN" and bundles:
+                self.row_index = (self.row_index + 1) % len(bundles)
+            elif key == "ENTER" and bundles:
+                archive = bundles[min(self.row_index, len(bundles) - 1)]
+                sidecar = Path(str(archive) + ".sha256")
+                if not self._bundle_has_sidecar(archive):
+                    self._show_output("Missing checksum",
+                                      f"Copy {sidecar.name} beside {archive.name}, then retry.",
+                                      back="bundle_picker")
+                else:
+                    self._start_update(archive)
+        elif self.screen == "offline_activate_confirm":
+            if key == "ESC":
+                self._screen("updates")
+            elif key == "ENTER":
+                self._activate_staged(offline=True)
+        elif self.screen == "files":
+            files = self._files()
+            if key == "ESC":
+                if self.file_dir == self.file_root:
+                    self._screen("home")
+                else:
+                    self.file_dir = self.file_dir.parent
+                    self.row_index = 0
+            elif key.char.lower() == "l":
+                self.file_root = upstream_logs_path()
+                self.file_dir = self.file_root
+                self.row_index = 0
+            elif key.char.lower() == "w":
+                self.file_root = self.workspace
+                self.file_dir = self.file_root
+                self.row_index = 0
+            elif key == "UP" and files:
+                self.row_index = (self.row_index - 1) % len(files)
+            elif key == "DOWN" and files:
+                self.row_index = (self.row_index + 1) % len(files)
+            elif key == "ENTER" and files:
+                selected = files[self.row_index]
+                if selected.is_dir():
+                    self.file_dir, self.row_index = selected, 0
+                else:
+                    try:
+                        if selected.stat().st_size > 64 * 1024:
+                            body = f"{selected}\n{selected.stat().st_size} bytes. Copy the full file with SSH or an SD card."
+                        else:
+                            body = selected.read_text(encoding="utf-8")
+                    except UnicodeError:
+                        body = f"{selected}\nBinary file; open from the upstream console."
+                    except OSError as exc:
+                        body = f"Could not read {selected}: {exc}"
+                    self._show_output(selected.name, body, back="files")
+        elif self.screen == "themes":
+            if key == "ESC":
+                self._screen("home")
+            elif key == "UP":
+                self.row_index = (self.row_index - 1) % len(THEMES)
+            elif key == "DOWN":
+                self.row_index = (self.row_index + 1) % len(THEMES)
+            elif key == "ENTER":
+                self.theme = save_theme(THEMES[self.row_index].key, self.theme_file)
+        elif self.screen == "output":
+            if key == "ESC" and not self.busy:
+                self._screen(self.previous_screen)
+            elif key == "UP":
+                self.scroll = max(0, self.scroll - 1)
+            elif key == "DOWN":
+                self.scroll += 1
+            elif key == "PAGEUP":
+                self.scroll = max(0, self.scroll - 8)
+            elif key == "PAGEDOWN":
+                self.scroll += 8
+
+    def _handle_console(self, key: Key) -> None:
+        if key == "ESC":
+            self._screen("home")
+            return
+        if key in {"UP", "PAGEUP"}:
+            if self.terminal_screen is not None:
+                self.console_scroll = min(len(self.terminal_screen.history),
+                                          self.console_scroll + (1 if key == "UP" else 8))
+            return
+        if key in {"DOWN", "PAGEDOWN"}:
+            self.console_scroll = max(0, self.console_scroll - (1 if key == "DOWN" else 8))
+            return
+        if key == "END" and self.console_scroll:
+            self.console_scroll = 0
+            return
+        self.console_scroll = 0
+        if self.terminal is None or not self.terminal.alive:
+            return
+        if key == "CTRL_C":
+            self.terminal.interrupt()
+        elif key == "CTRL_ESCAPE":
+            self.terminal.send("\x1b")
+        elif key == "TAB":
+            self.terminal.send("\t")
+        elif key == "BACKSPACE":
+            self.terminal.send("\x7f")
+        elif key == "ENTER":
+            self.terminal.send("\r")
+        elif key in {"LEFT", "RIGHT"}:
+            sequence = {"RIGHT": "C", "LEFT": "D"}[key.name]
+            self.terminal.send("\x1b[" + sequence)
+        elif key == "HOME":
+            self.terminal.send("\x1b[H")
+        elif key == "END":
+            self.terminal.send("\x1b[F")
+        elif key == "DELETE":
+            self.terminal.send("\x1b[3~")
+        elif len(key.name) == 6 and key.name.startswith("CTRL_") and "A" <= key.name[-1] <= "Z":
+            self.terminal.send(chr(ord(key.name[-1]) - ord("A") + 1))
+        elif key.char and ord(key.char[0]) >= 32:
+            self.terminal.send(key.char)
+
+    def _console_view_lines(self) -> list[str]:
+        if self.terminal_screen is None:
+            return ["Connecting…"]
+        lines = self.terminal_screen.all_lines()
+        offset = min(self.console_scroll, len(self.terminal_screen.history))
+        end = len(lines) - offset
+        return lines[max(0, end - 8):end]
+
+    def _handle_entry(self, key: Key) -> None:
+        if key == "ESC":
+            target = {"search": "catalog", "pin": "devices", "bwm_passkey": "devices",
+                      "endpoint": "devices", "command": self.entry_back}.get(self.entry_kind, "home")
+            self._screen(target)
+        elif key == "BACKSPACE":
+            self.entry = self.entry[:-1]
+        elif key == "ENTER":
+            value = self.entry.strip()
+            if self.entry_kind == "search":
+                self.catalog_query = value
+                self._apply_catalog_query()
+                self._screen("catalog")
+            elif self.entry_kind == "endpoint":
+                try:
+                    endpoint = validate_endpoint(value)
+                    if endpoint not in self.endpoints:
+                        self.endpoints.append(endpoint)
+                        save_endpoints(self.config, self.endpoints)
+                    self.refresh()
+                    self.active = next(item for item in self.connections if item.port == endpoint)
+                    self._close_terminal()
+                    self._screen("home")
+                except (TypeError, ValueError) as exc:
+                    self._show_output("Invalid endpoint", str(exc), back="devices")
+            elif self.entry_kind in {"pin", "bwm_passkey"}:
+                address = self.pending_pair_address
+                if not address:
+                    self._show_output("Pairing cancelled", "Select a Bluetooth device again.", back="devices")
+                    return
+                if self.entry_kind == "bwm_passkey":
+                    self._show_output("Pairing BWM", "Bonding the BWM over BLE…", back="devices")
+                    self._task("pair_bwm", lambda: pair_bwm(address, value))
+                else:
+                    self._show_output("Pairing BlueShark", "Pairing over Bluetooth Classic…", back="devices")
+                    self._task("pair", lambda: pair_blueshark(address, value))
+            elif self.entry_kind == "command" and value:
+                self._run_command(value)
+        elif (key.char and (self.entry_kind == "command" or len(self.entry) < 512)
+              and ord(key.char[0]) >= 32):
+            self.entry += key.char
+
+    def _device_options(self) -> list[str]:
+        return [item.label for item in self.connections] + ["Refresh USB", "Scan Bluetooth", "Add endpoint", "Use offline console"]
+
+    def _key_workflow_options(self) -> list[tuple[str, str | None]]:
+        options: list[tuple[str, str | None]] = []
+        if self.key_activity.snapshot() is not None:
+            options.append(("View last activity", None))
+        return options + list(KEY_WORKFLOWS)
+
+    def _files(self) -> list[Path]:
+        try:
+            return sorted(self.file_dir.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower()))[:500]
+        except OSError:
+            return []
+
+    def _local_bundles(self) -> list[Path]:
+        """List only exact-name archives in the two documented import folders."""
+        found: list[tuple[float, int, Path]] = []
+        for index, directory in enumerate(self.bundle_dirs):
+            try:
+                for path in directory.iterdir():
+                    if (LOCAL_BUNDLE_NAME.fullmatch(path.name) and not path.is_symlink()
+                            and path.is_file()):
+                        try:
+                            found.append((path.stat().st_mtime, -index, path))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return [path for _, _, path in sorted(found, reverse=True)[:200]]
+
+    @staticmethod
+    def _bundle_has_sidecar(path: Path) -> bool:
+        sidecar = Path(str(path) + ".sha256")
+        return sidecar.is_file() and not sidecar.is_symlink()
+
+    def render(self) -> Image.Image:
+        t = self.theme
+        image = Image.new("RGB", (WIDTH, HEIGHT), t.background)
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((0, 0, WIDTH, 23), fill=t.panel)
+        draw.ellipse((7, 5, 12, 10), fill=t.accent)
+        draw.ellipse((15, 2, 20, 7), fill=t.accent)
+        draw.ellipse((23, 5, 28, 10), fill=t.accent)
+        draw.line(((9, 10), (12, 16)), fill=t.accent, width=2)
+        draw.line(((17, 7), (17, 16)), fill=t.accent, width=2)
+        draw.line(((25, 10), (22, 16)), fill=t.accent, width=2)
+        draw.line(((11, 16), (23, 16)), fill=t.accent, width=2)
+        draw.line(((13, 19), (21, 19)), fill=t.accent, width=2)
+        draw.text((34, 4), "PM0", font=TITLE, fill=t.accent)
+        status = self.active.label if self.active else "Offline"
+        draw.text((83, 6), _fit(draw, status, 175, SMALL), font=SMALL, fill=t.muted)
+        draw.text((269, 6), __version__, font=SMALL, fill=t.muted)
+        if self.screen == "home":
+            choices = ["Stop raw capture" if item == "Raw console capture" and self.capture_stream is not None
+                       else item for item in MENU]
+            self._list(draw, choices, self.menu_index, top=30, row_height=19, visible=6)
+            self._footer(draw, "Up/Down  Enter  Esc exit")
+        elif self.screen == "devices":
+            self._title(draw, "Connections")
+            self._list(draw, self._device_options(), self.row_index, top=47, row_height=20, visible=5)
+            selected = self.connections[self.row_index] if self.row_index < len(self.connections) else None
+            self._footer(draw, "Enter select  P pair  B bridge" if selected and selected.kind == "ble"
+                         else "Enter select  B stop bridge" if selected and selected.kind == "bridge"
+                         else "Enter select  I info  D remove")
+        elif self.screen == "catalog":
+            self._title(draw, f"Commands {len(self.catalog_entries)}" + (f" · {self.catalog_query}" if self.catalog_query else ""))
+            names = [item.path if item.kind == "command" else f"{item.kind}: {item.path}" for item in self.catalog_entries]
+            self._list(draw, names or ["No matching commands"], self.row_index, top=47, row_height=20,
+                       visible=5, page_aligned=True)
+            self._footer(draw, "S search  Left/Right page  Enter help")
+        elif self.screen == "catalog_detail":
+            item = self.selected_command
+            self._title(draw, item.path if item else "Command")
+            if item is None:
+                details = ""
+            else:
+                availability = ("Available offline" if item.available_offline is True else
+                                "Needs Proxmark connection" if item.available_offline is False else
+                                "Offline use unverified")
+                details = availability + "\n" + item.summary + "\n" + item.help_text
+            lines = _wrap(draw, details, 300)
+            self._text_lines(draw, lines, top=48, visible=8)
+            self._footer(draw, "Enter edit/run  Up/Down help")
+        elif self.screen == "console":
+            title = f"Console ↑{self.console_scroll}" if self.console_scroll else "Interactive console"
+            self._title(draw, title)
+            for index, line in enumerate(self._console_view_lines()):
+                draw.text((8, 46 + index * 13), _fit(draw, line, 305, SMALL), font=SMALL, fill=t.text)
+            self._footer(draw, "Up/Dn line  PgUp/Dn page  End live" if self.console_scroll else
+                         "Up scroll  Ctrl+P/N hist  Esc home")
+        elif self.screen == "key_activity":
+            self._render_key_activity(draw)
+        elif self.screen == "key_workflows":
+            self._title(draw, "Key workflows")
+            self._list(draw, [item[0] for item in self._key_workflow_options()], self.row_index,
+                       top=47, row_height=20, visible=5)
+            self._footer(draw, "Enter edit command  Esc home")
+        elif self.screen == "quick":
+            self._title(draw, "Quick actions")
+            self._list(draw, [label for label, _ in QUICK], self.row_index, top=47, row_height=20, visible=5)
+            self._footer(draw, "Enter run  Esc back")
+        elif self.screen == "flash":
+            self._title(draw, "Flash device")
+            self._list(draw, [item[0] for item in FLASH_CHOICES], self.row_index, top=47, row_height=20, visible=5)
+            self._footer(draw, "USB recovery first  Enter preflight")
+        elif self.screen in {"flash_start_select", "flash_verify_select", "flash_reconnect_select"}:
+            self._title(draw, "Select bootloader USB" if self.screen == "flash_start_select" else "Select reconnected USB")
+            self._list(draw, [item.label for item in self.verify_connections], self.row_index,
+                       top=47, row_height=20, visible=5)
+            self._footer(draw, "Confirm same device  Enter probe")
+        elif self.screen in {"flash_confirm", "flash_progress", "flash_verify_pending", "flash_same_device_confirm", "flash_start_same_device_confirm", "flash_wireless_prior_confirm", "offline_activate_confirm", "output"}:
+            self._title(draw, self.output_title)
+            self._text_lines(draw, self.output_lines, top=48, visible=8)
+            footer = "Up/Down review  Enter next/flash" if self.screen == "flash_confirm" else (
+                ("Enter accept  Ctrl+C cancel" if self.flash_session is not None
+                 and self.flash_session.awaiting_prompt else
+                 "Wait for flasher  Keep power" if self.flash_session is not None
+                 and self.flash_session.state == "running" else
+                 "Enter reconnect  Ctrl+C cancel") if self.screen == "flash_progress" else
+                "Enter check  Esc back" if self.screen == "flash_verify_pending" else
+                "Enter confirm same device  Esc cancel" if self.screen in {"flash_same_device_confirm", "flash_start_same_device_confirm"} else
+                "Enter yes  Esc cancel" if self.screen == "flash_wireless_prior_confirm" else
+                "Enter select  Esc cancel" if self.screen == "offline_activate_confirm" else
+                "Up/Down scroll  Esc back")
+            self._footer(draw, footer)
+        elif self.screen == "updates":
+            self._title(draw, "Upstream bundles")
+            try:
+                from . import updater
+                state = updater.status()
+            except Exception:
+                state = "No installed bundle"
+            draw.text((8, 48), _fit(draw, state.splitlines()[0], 302, SMALL), font=SMALL, fill=t.muted)
+            options = [f"Channel: {self.channel}", *UPDATE_OPTIONS[1:]]
+            self._list(draw, options, self.row_index, top=61, row_height=18, visible=5)
+            self._footer(draw, "Enter select  Esc back")
+        elif self.screen == "bundle_picker":
+            self._title(draw, "Local upstream bundles")
+            bundles = self.bundle_entries
+            if bundles:
+                labels = [("No SHA  " if not self._bundle_has_sidecar(path) else "")
+                          + path.name[11:23] + " · " + path.parent.name for path in bundles]
+                self._list(draw, labels, self.row_index, top=47, row_height=20, visible=5)
+                self._footer(draw, "R refresh  Enter stage  Esc back")
+            else:
+                draw.text((8, 49), "Copy bundle + .sha256 to:", font=SMALL, fill=t.muted)
+                draw.text((8, 66), "~/Documents/PM0/updates", font=SMALL, fill=t.text)
+                draw.text((8, 83), "or ~/Downloads", font=SMALL, fill=t.text)
+                self._footer(draw, "R refresh  Esc back")
+        elif self.screen == "graph":
+            self._title(draw, "Signal graph")
+            if self.graph is not None:
+                count = len(self.graph.samples)
+                span = self.graph_span or count
+                graph_image = self.graph.render(310, 103, start=self.graph_start, span=span,
+                                                background=t.background, trace=t.accent)
+                image.paste(graph_image, (5, 46))
+            self._footer(draw, "Left/Right pan  Up/Down zoom")
+        elif self.screen == "picture":
+            self._title(draw, self.picture.title if self.picture else "Picture")
+            if self.picture is not None:
+                preview = self.picture.image()
+                preview.thumbnail((310, 103))
+                image.paste(preview, ((WIDTH - preview.width) // 2, 46 + (103 - preview.height) // 2))
+            self._footer(draw, "Esc return to console")
+        elif self.screen == "files":
+            self._title(draw, "Files · " + self.file_dir.name)
+            self._list(draw, [item.name + ("/" if item.is_dir() else "") for item in self._files()] or ["No files"],
+                       self.row_index, top=47, row_height=20, visible=5)
+            self._footer(draw, "L upstream logs  W PM0 files  Esc back")
+        elif self.screen == "themes":
+            self._title(draw, "Color themes")
+            self._list(draw, [item.name + ("  [ON]" if item.key == self.theme.key else "") for item in THEMES],
+                       self.row_index, top=47, row_height=20, visible=5)
+            self._footer(draw, "Enter apply  Esc back")
+        elif self.screen.startswith("entry_"):
+            title = {"search": "Search commands", "endpoint": "Add endpoint", "pin": "BlueShark PIN",
+                     "bwm_passkey": "BWM BLE passkey", "command": "Exact command"}.get(self.entry_kind, "Input")
+            self._title(draw, title)
+            hint = {"endpoint": "bt:MAC · ble:MAC · tcp:IP:PORT", "pin": "Default PIN: 1234",
+                    "bwm_passkey": "Six digits; factory key: 123456",
+                    "command": "Edit arguments, then Enter"}.get(self.entry_kind, "")
+            draw.text((8, 50), _fit(draw, hint, 303, SMALL), font=SMALL, fill=t.muted)
+            draw.rounded_rectangle((5, 68, 315, 135), radius=4, fill=t.panel)
+            lines = _wrap(draw, self.entry + "▌", 295, FONT)
+            for index, line in enumerate(lines[-3:]):
+                draw.text((11, 75 + 17 * index), line, font=FONT, fill=t.text)
+            self._footer(draw, "Enter confirm  Esc cancel")
+        return image
+
+    def _render_key_activity(self, draw: ImageDraw.ImageDraw) -> None:
+        """Show only facts parsed from the selected upstream command's PTY output."""
+        self._title(draw, "Key activity")
+        snapshot: KeyActivitySnapshot | None = self.key_activity.snapshot()
+        if snapshot is None:
+            draw.text((8, 54), "No tracked key command yet.", font=FONT, fill=self.theme.muted)
+            draw.text((8, 73), "Run one from All commands.", font=FONT, fill=self.theme.muted)
+            self._footer(draw, "Esc raw console")
+            return
+
+        t = self.theme
+        mode = {
+            "classic_autopwn": "Classic autopwn",
+            "classic_fchk": "Classic fchk",
+            "classic_chk": "Classic chk",
+            "mfp_chk": "MIFARE Plus chk",
+            "iclass_chk": "iCLASS chk",
+        }[snapshot.kind]
+        draw.rounded_rectangle((7, 47, 111, 64), radius=4, fill=t.selected, outline=t.border)
+        draw.text((12, 50), _fit(draw, mode, 95, SMALL), font=SMALL, fill=t.accent)
+        draw.text((119, 49), _fit(draw, snapshot.phase, 193, SMALL), font=SMALL, fill=t.text)
+
+        if snapshot.progress is not None:
+            progress = snapshot.progress
+            description = f"{progress.label}  {progress.done}/{progress.total}"
+            draw.text((8, 67), _fit(draw, description, 263, SMALL), font=SMALL, fill=t.muted)
+            draw.text((282, 67), f"{int(progress.fraction * 100)}%", font=SMALL, fill=t.accent)
+            draw.rounded_rectangle((7, 80, 312, 86), radius=3, fill=t.panel, outline=t.border)
+            fill_width = round(303 * progress.fraction)
+            if fill_width:
+                draw.rounded_rectangle((8, 81, 8 + fill_width, 85), radius=2, fill=t.accent)
+        else:
+            draw.text((8, 70), "No measured phase progress from upstream", font=SMALL, fill=t.muted)
+            draw.line((7, 84, 312, 84), fill=t.border)
+
+        draw.rounded_rectangle((6, 91, 314, 149), radius=4, fill=t.panel, outline=t.border)
+        keys = snapshot.keys
+        count = len(keys)
+        draw.text((12, 94), f"Reported keys  {count}", font=SMALL, fill=t.accent)
+        start = min(count - 1, self.key_row) // 2 * 2 if count else 0
+        if count:
+            visible = keys[start:start + 2]
+            draw.text((255, 94), f"{start + 1}-{start + len(visible)}/{count}", font=SMALL, fill=t.muted)
+            for index, key in enumerate(visible):
+                y = 106 + index * 21
+                selected = start + index == self.key_row
+                if selected:
+                    draw.rounded_rectangle((9, y - 1, 311, y + 20), radius=3, fill=t.selected)
+                label = f"Sector {key.sector:03d} · {key.key_type}" if key.sector is not None else "Key · sector unknown"
+                draw.text((13, y), _fit(draw, label, 179, SMALL), font=SMALL, fill=t.text)
+                draw.text((203, y), _fit(draw, key.source, 104, SMALL), font=SMALL, fill=t.muted)
+                draw.text((13, y + 9), key.value, font=FONT, fill=t.accent)
+        else:
+            draw.text((13, 113), "Waiting for upstream key output", font=FONT, fill=t.muted)
+            draw.text((13, 131), "Esc shows every raw line", font=SMALL, fill=t.muted)
+        self._footer(draw, "Esc raw console  Up/Dn key  Left/Right page")
+
+    def _title(self, draw, title: str) -> None:
+        draw.text((8, 29), _fit(draw, title, 304, TITLE), font=TITLE, fill=self.theme.text)
+
+    def _footer(self, draw, text: str) -> None:
+        draw.rectangle((0, 152, WIDTH, HEIGHT), fill=self.theme.panel)
+        draw.text((8, 155), _fit(draw, text, 304, SMALL), font=SMALL, fill=self.theme.muted)
+
+    def _list(self, draw, items, selected: int, *, top: int, row_height: int, visible: int,
+              page_aligned: bool = False) -> None:
+        if not items:
+            return
+        selected = min(selected, len(items) - 1)
+        start = ((selected // visible) * visible if page_aligned else
+                 max(0, min(selected - visible + 1, len(items) - visible)))
+        for row, index in enumerate(range(start, min(start + visible, len(items)))):
+            y = top + row * row_height
+            if index == selected:
+                draw.rounded_rectangle((5, y - 1, 315, y + row_height - 2), radius=3, fill=self.theme.selected)
+            draw.text((10, y + 2), _fit(draw, str(items[index]), 296, FONT), font=FONT,
+                      fill=self.theme.text if index == selected else self.theme.muted)
+
+    def _text_lines(self, draw, lines, *, top: int, visible: int) -> None:
+        self.scroll = min(self.scroll, max(0, len(lines) - visible))
+        for index, line in enumerate(lines[self.scroll:self.scroll + visible]):
+            draw.text((8, top + 13 * index), line, font=SMALL, fill=self.theme.text)

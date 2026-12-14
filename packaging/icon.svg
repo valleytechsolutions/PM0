@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="PM0 crown badge">
+  <rect x="16" y="16" width="480" height="480" rx="94" fill="#061b15"/>
+  <circle cx="256" cy="256" r="204" fill="none" stroke="#278c66" stroke-width="10"/>
+  <!-- Three separate finials and an arced band form an original crown. -->
+  <path d="M137 187h24l25 90h-23zM243 137h26v140h-26zM351 187h24l-26 90h-23z" fill="#20b985"/>
+  <path d="M129 247Q256 314 383 247l-23 67Q256 350 152 314z" fill="#2fe39a"/>
+  <circle cx="149" cy="175" r="20" fill="#d8ffe9"/>
+  <circle cx="256" cy="125" r="22" fill="#d8ffe9"/>
+  <circle cx="363" cy="175" r="20" fill="#d8ffe9"/>
+  <path d="M151 405v-54h28q24 0 24 23t-24 23h-28M221 405v-54l28 30 28-30v54" fill="none" stroke="#e8fff2" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+  <ellipse cx="322" cy="378" rx="23" ry="28" fill="none" stroke="#e8fff2" stroke-width="16"/>
+</svg>

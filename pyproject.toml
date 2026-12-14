@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pm0"
+version = "0.1.14"
+description = "Cardputer Zero interface for Proxmark3, RDV4 and Proxmark 5"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["Pillow>=9.4"]
+license = { text = "GPL-3.0-only" }
+
+[project.scripts]
+pm0 = "pm0.__main__:main"
+pm0-update = "pm0.updater:main"
+
+[tool.setuptools.packages.find]
+include = ["pm0*"]

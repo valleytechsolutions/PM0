@@ -1,0 +1,28 @@
+{
+  "package_name": "pm0",
+  "version": "0.1.14",
+  "app_name": "PM-Zero",
+  "bin_name": "pm0",
+  "description": "Cardputer Zero interface for the RfidResearchGroup Proxmark3 client",
+  "store": {
+    "summary": "Proxmark command console, wireless links and guided firmware updates",
+    "description": "A keyboard-first Proxmark client for Cardputer Zero. Browse the exact upstream command catalog, use a persistent interactive console, connect by USB or supported wireless modules, and stage verified client bundles before activating them. Guided flashing checks the selected device and firmware bundle.",
+    "categories": ["Security", "Radio & Comms"],
+    "screenshots": ["screenshots/home.png", "screenshots/themes.png"],
+    "icon": "packaging/icon.png",
+    "license": "GPL-3.0-only",
+    "source_repo": "https://github.com/valleytechsolutions/PM0",
+    "author": {"github": "valleytechsolutions", "display_name": "Valleytech Custom Solutions"},
+    "share_code": "PM00",
+    "permissions": {
+      "camera": false,
+      "microphone": false,
+      "imu": false,
+      "network": true,
+      "additional_hardware": true,
+      "background_service": false,
+      "external_display": false
+    },
+    "locales": {}
+  }
+}

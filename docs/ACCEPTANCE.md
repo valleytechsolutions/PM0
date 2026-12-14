@@ -1,0 +1,208 @@
+# PM0 acceptance record
+
+PM0 targets the stock Cardputer Zero OS first. Complete this record on a real
+Cardputer Zero with the owner's RDV4.01 + BlueShark and Proxmark 5 + BWM. Record
+the PM0 commit, upstream commit, package SHA-256, OS version, device firmware
+versions, and test date before changing a device. Preserve the original client
+bundle and a known working USB recovery path.
+
+Host unit tests and an ARM64 package build do not establish hardware acceptance.
+Public source availability does not mean the device features are physically
+verified. Do not publish an AppStore package on host evidence alone.
+
+## Environment and installation
+
+- [ ] On the stock Cardputer Zero, record `cat /etc/os-release`,
+  `dpkg --print-architecture`, `python3 --version`, and `df -h /`.
+  Copy the package and its `.sha256` file to the device and run
+  `sha256sum -c pm0_0.1.14_arm64.deb.sha256` before installation.
+  Run `sudo apt install --simulate --no-remove ./pm0_0.1.14_arm64.deb`; confirm that its
+  dependencies resolve and that no unrelated packages would be removed. Save
+  the output. CI simulates installation on Debian Trixie ARM64, which does not
+  prove resolution on the device's exact stock image.
+- [ ] Install the ARM64 `.deb` on stock Cardputer Zero OS through its package
+  installer; launch PM0 from APPLaunch with the built-in screen and keyboard.
+- [ ] Confirm 320 × 170 rendering, readable scrolling and focus, all five
+  themes, the default green-on-black theme, suspend/resume, and clean exit.
+- [ ] Confirm the USB Host switch is set right/down; use USB-C2 for external
+  power during USB tests. Verify the PM0 user can open the discovered serial
+  device without root.
+- [ ] Start PM0 offline. Confirm the bundled catalog opens, contains the
+  generated command count for the pinned upstream client, pages five entries
+  with Fn+Left/Right, can search its first and last entries, and opens complete
+  help. Confirm scripts from `luascripts`,
+  `cmdscripts`, and `pyscripts` are indexed when built with Python support.
+- [ ] Start with an unrelated USB serial candidate present. Confirm PM0 stays
+  offline, explicitly selecting a discovered Proxmark binds the console, and
+  Connections > Use offline console returns it to offline mode.
+- [ ] In the interactive console, run offline `help`, `prefs show`, a command
+  with arguments, Fn+Up/Down scrollback, command history through Ctrl+P/N,
+  Ctrl-C, and a script. Check output capture,
+  errors, file save location, graph, and picture rendering. Compare behavior
+  with the same pinned client in a Linux terminal.
+- [ ] From All commands and the Key activity picker, launch each tracked key
+  workflow (`hf mf autopwn`, `hf mf fchk`, `hf mf chk`, `hf mfp chk`,
+  `hf iclass chk`) on a
+  permitted test tag. Verify
+  the Key activity view shows full key values, sector and source only when
+  upstream reports them, and shows a count-based bar only for phases with
+  measured progress. Page through more than two reported keys, then press Esc
+  once to inspect raw output and answer any upstream prompt. Compare every
+  displayed value with that raw output; check all five themes for legibility.
+- [ ] With the pinned master bundle, a selected Proxmark, and a working
+  Cardputer audio output, run `script run theremin.py`. Confirm live HF tuning
+  changes the sound through the selected USB or wireless connection, then stop
+  the continuous command and confirm the audio device and client return to an
+  idle state. Record the audio output device and whether Enter or Ctrl-C
+  stopped it cleanly. Stable `v4.23346` retains upstream's separate-client
+  script; record its behavior separately and do not count it as selected-link
+  streaming acceptance.
+
+## Recovery prerequisites before any firmware write
+
+- [ ] Keep a known working USB cable, an external Linux recovery host, and the
+  current working client and firmware available. Record the device's original
+  `hw version` and `hw status` before selecting a new image. Test that the
+  recovery host can see the device over USB without writing firmware.
+- [ ] Before an RDV4.01 bootrom write, arrange an RDV4-compatible JTAG interface,
+  wiring, and OpenOCD procedure. USB flashing can recover a failed fullimage
+  while the bootloader still works; a damaged bootloader can require JTAG.
+  Use the [upstream JTAG recovery notes](https://github.com/RfidResearchGroup/proxmark3/blob/master/doc/jtag_notes.md).
+  Defer the bootrom write if this recovery route is unavailable.
+- [ ] Before a PM5 bootrom write, save the verified
+  `pm0-pm5-recovery-<upstream-sha>.bin` from the same pinned build and its
+  `.sha256` and `provenance.json`. Run `sha256sum -c` on its sidecar, confirm
+  that its SHA-256 equals the bundle's file hash for the path named by
+  `profiles.pm5.recovery`, and retain an external host with `dfu-util`.
+  PM0 does not perform emergency DFU writes. Follow the
+  [upstream PM5 DFU recovery procedure](https://github.com/RfidResearchGroup/proxmark3/blob/master/doc/md/PM5_Start_Here/Getting_Started_With_PM5.md)
+  if USB bootloader flashing cannot recover the PM5. Keep the BWM recovery
+  procedure from the pinned BWM usage guide separately: a BWM that no longer
+  responds cannot be repaired through the guided BWM command.
+
+## RDV4.01 and BlueShark
+
+- [ ] With the RDV4.01 connected by USB, record the USB port and the live
+  `hw version` and `hw status` output. Confirm PM0 identifies the RDV4 platform
+  from the live version response before offering the RDV4 firmware profile.
+- [ ] If the current client reports capabilities v7 instead of its expected
+  version, confirm the selected bundle contains a hashed legacy probe built
+  from RRG `v4.21611` (`aaacc75e9fc4eb8d0bca4d834423a57f9b90f36f`).
+  Verify its read-only `hw version` reports `Device... RDV4` and
+  `Firmware... RDV4`, then plain `mem info` reports both
+  `Signature... ( ok )` and `Genuine Proxmark3 RDV4 signature detected`.
+  Record the USB serial and enumeration across both reads. A capabilities
+  match by itself does not prove that the running firmware came from that
+  exact older release. Confirm PM0 refuses the legacy migration if either
+  model or signature evidence is missing, the USB instance changes, or the
+  legacy client hash differs from the selected bundle.
+- [ ] Run a non-writing HF/LF search and `hw tune`; verify console and quick
+  action output match the pinned upstream client.
+- [ ] Pair BlueShark with its actual PIN. Connect via `bt:<MAC>`, run
+  `hw version`, `hw status`, an HF/LF read, and a script. Disconnect/reconnect
+  and repeat. Verify PM0 refuses RDV4 firmware flashing over Bluetooth.
+- [ ] Record the pre-flash firmware version and a backup/recovery route. For a
+  v7 device, test the guided USB **fullimage-only** migration with the checked
+  read-only bootloader probe. Reconnect the same RDV4 in bootloader mode and
+  require a changed USB enumeration with the same serial. Confirm the probe
+  reports bootrom mode, bootloader major version at least 1, and a 512 KiB
+  chip from its raw chip ID before any write. Confirm the hashed fullimage's
+  ELF load segments stay outside bootrom and span the reviewed OS flash layout.
+  If any proof is missing, PM0 must refuse to start the flasher. Confirm the
+  flasher receives exactly one fullimage and no `--unlock-bootloader` argument.
+  Follow upstream's RDV4 button and LED instructions; an older bootloader may
+  require the button held throughout the write. The upstream flasher may advise
+  a bootloader update while this OS-only plan keeps bootrom unchanged. Reconnect
+  and prove the OS revision matches the selected image with the current client;
+  then test `hw status`, USB commands, and BlueShark.
+- [ ] If a bootrom update is required, arrange working JTAG recovery first and
+  separately test guided USB bootrom + fullimage. Verify both components with
+  the current client afterward. PM0 must refuse legacy bootrom-only flashing.
+- [ ] Once the RDV4 is running current compatible firmware, test a later
+  fullimage-only guided update. Only choose bootrom separately when required
+  and after the JTAG recovery prerequisite above is met.
+  Confirm the app checks fresh bootloader enumeration and same-device
+  confirmation before the first write and between images, including a changed
+  USB port. Reconnect, verify both versions, and repeat a
+  USB and BlueShark command. Never infer the firmware family from VID:PID.
+
+## Proxmark 5 and BWM
+
+- [ ] With the PM5 connected by USB, record live `hw version` and `hw status`.
+  Confirm the app selects the PM5 profile from the live response and rejects a
+  mismatched RDV4 profile.
+- [ ] For a first PM5 flash, confirm the PM5 DFU recovery prerequisite above.
+  Remove the BWM and battery as upstream directs, use the USB port beside the
+  yellow button, and follow the bootrom +
+  fullimage flow. Confirm the app requires fresh bootloader evidence before
+  the first write and between steps, including a changed USB port. Keep the BWM
+  and battery removed through fullimage. Confirm PM0 reports main firmware and
+  FPGA results from post-flash `hw version` and `hw status`, while the BWM remains
+  pending until its separate battery-checked upgrade.
+- [ ] Install or upgrade the BWM using the matching firmware and SHA-512 file
+  from the same pinned build, following the BWM-specific guided action. Verify
+  its reported version and that it remains usable after power cycling.
+- [ ] Connect through BWM `ble:<MAC>` and run `hw version`, `hw status`, an
+  HF/LF command, and a script. If Wi-Fi is configured, repeat on
+  `tcp:<host>:18888` and `udp:<host>:18888`.
+- [ ] If direct `ble:<MAC>` fails, select the BWM in Connections and press B to
+  start the optional upstream BLE bridge. Confirm its TCP listener binds only
+  `127.0.0.1`, `hw version` and a non-writing command work through the bridge,
+  guided flashing refuses that endpoint, and pressing B or leaving PM0 closes
+  the listener and the BLE connection. Repeat after a forced BLE disconnect.
+- [ ] Enable BWM BLE pairing over a working USB connection with a recorded
+  six-digit passkey. In PM0 Connections, select the BWM `ble:` endpoint, press
+  **P**, enter that passkey, and confirm the bonded BLE connection can run
+  `hw version`. Disconnect and reconnect to confirm the bond persists.
+- [ ] With a previously USB-flashed PM5, flash a later **fullimage only** over
+  BLE. Repeat over Wi-Fi only if the BWM and network support it. Reconnect and
+  verify main firmware and FPGA results, check the separate BWM status, and
+  repeat a command. Confirm wireless bootrom requests are blocked and PM0 asks
+  for prior USB setup confirmation before wireless fullimage preflight.
+- [ ] Exercise non-writing failure paths: select a mismatched firmware profile,
+  an inaccessible port, and a deliberately altered staged test copy of a bundle.
+  Confirm each stops before a write and leaves the current client selected.
+  With a simulated flasher, confirm Enter cannot answer a later prompt before
+  that prompt appears, and Ctrl+C on the flash screen cannot kill a running
+  image write. Prove that an unexpected PM0 UI exit does not terminate an active
+  flash process before using that recovery claim for real devices.
+  Confirm the BWM below-50% rejection in the host tests or if such a reading
+  occurs naturally; do not drain the battery for this check. After any real
+  flash, verify a live `hw version`,
+  `hw status`, and a working command; a process exit code alone is insufficient.
+
+## Updates and AppStore gate
+
+- [x] Resolve `master`, latest stable, and any published prerelease to exact
+  upstream commits. If no prerelease exists, show that state clearly. On the
+  stock Cardputer Zero, `pm0-update --check` resolved master to
+  `7c53d465498beaead1ce0bf901bb8d2ae577e29e`, stable `v4.23346` to
+  `dc0110c29d320e04b37ea436ee2924901407ae72`, and reported
+  `No upstream prerelease is published` for prerelease (2026-12-14 UTC).
+- [ ] Confirm each channel's bundle manifest reports the actual theremin stream
+  capability; stable `v4.23346` must not claim the embedded adaptation.
+- [ ] Confirm stable `v4.23346` reports its missing BWM image and standalone PM5
+  FPGA resource, declines guided BWM upgrade, and does not claim either
+  post-flash component verified. Confirm master includes both resources and
+  keeps its separate battery-checked BWM action.
+- [ ] With Cardputer networking unavailable, copy a locally supplied ARM64
+  bundle and adjacent `.sha256` file into `~/Documents/PM0/updates/` or
+  `~/Downloads` and stage it through **Updates → Import local bundle**. Repeat
+  with a missing or altered sidecar and confirm staging stops without an
+  online lookup or active-client change. Stage a published bundle separately.
+  Confirm archive and
+  manifest hashes, client/catalog/firmware provenance, and all three firmware
+  profiles. A bad hash or incompatible client must leave the active bundle
+  unchanged. Activate a tested candidate and verify rollback.
+- [ ] Compare catalog entries and `--fulltext`/`--markdown` output of the
+  selected client to ensure every leaf command is accessible. Exercise
+  representative commands from `hf`, `lf`, `hw`, `data`, `script`, and `pm5`.
+  A command which requires unavailable hardware may still be present in the
+  catalog, but its limitation must be shown accurately.
+- [ ] Run the official Cardputer Zero packaging/preflight tool on the final
+  ARM64 package; capture real device screenshots, a demonstration video,
+  icon, description, and the required four-character share code.
+- [ ] Review license and upstream attribution, package size, dependencies,
+  the per-script notices recorded in [SCRIPTS.md](SCRIPTS.md), the independent
+  PM0 mark, public metadata, and device test evidence. Prepare the official
+  AppStore submission only after RDV4.01 and PM5 pass physical acceptance.

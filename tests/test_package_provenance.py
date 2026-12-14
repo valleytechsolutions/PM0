@@ -1,0 +1,122 @@
+"""Package provenance checks using an offline bundle and a simulated dpkg extraction."""
+
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from pm0 import __version__
+from tests.test_updater import SHA, make_bundle
+from tools import verify_package
+
+
+class PackageProvenanceTests(unittest.TestCase):
+    def test_debian_control_continuation_keeps_runtime_dependencies(self):
+        fields = verify_package._control_fields(
+            "Package: pm0\nDepends: python3 (>= 3.11), python3-pil,\n bluez, libreadline8t64\n")
+        self.assertEqual(fields["Depends"],
+                         "python3 (>= 3.11), python3-pil, bluez, libreadline8t64")
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.bundle = make_bundle(self.root)
+        self.deb = self.root / f"pm0_{__version__}_arm64.deb"
+        self.deb.write_bytes(b"package fixture")
+        self.deb.with_name(self.deb.name + ".sha256").write_text(
+            f"{hashlib.sha256(self.deb.read_bytes()).hexdigest()}  {self.deb.name}\n",
+            encoding="ascii",
+        )
+        self.ref = self.root / "source-ref.json"
+        self.ref.write_text(json.dumps({"sha": SHA, "ref": "master", "channel": "master"}),
+                            encoding="utf-8")
+
+    def test_sidecar_rejects_changed_archive_and_wrong_name(self):
+        self.assertEqual(verify_package._checked_sidecar(self.bundle),
+                         hashlib.sha256(self.bundle.read_bytes()).hexdigest())
+        self.bundle.write_bytes(self.bundle.read_bytes() + b"tampered")
+        with self.assertRaisesRegex(verify_package.PackageVerificationError, "Checksum mismatch"):
+            verify_package._checked_sidecar(self.bundle)
+        self.bundle.with_name(self.bundle.name + ".sha256").write_text(
+            "0" * 64 + "  another-file.tar.gz\n", encoding="ascii")
+        with self.assertRaisesRegex(verify_package.PackageVerificationError, "Invalid checksum sidecar"):
+            verify_package._checked_sidecar(self.bundle)
+
+    def test_rejects_debian_metadata_mismatch_before_extraction(self):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0,
+                                               "Package: pm0\nVersion: 0.0.0\nArchitecture: arm64\n", "")
+
+        with self.assertRaisesRegex(verify_package.PackageVerificationError, "Debian package identity"):
+            verify_package.verify(self.bundle, self.deb, self.ref, "b" * 40, runner=run)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], "--field")
+
+    def test_embedded_bundle_and_python_source_must_match(self):
+        def extracted_runner(*, alter_source=False, alter_manifest=False,
+                             alter_icon=False, alter_rules=False):
+            def run(argv, **kwargs):
+                if argv[1] == "--field":
+                    return subprocess.CompletedProcess(
+                        argv, 0,
+                        f"Package: pm0\nVersion: {__version__}\nArchitecture: arm64\n"
+                        "Depends: python3 (>= 3.11), python3-pil, bluez\n", "")
+                self.assertEqual(argv[1], "--extract")
+                extracted = Path(argv[-1])
+                app = extracted / "usr/share/APPLaunch/apps/pm0"
+                upstream = app / "upstream"
+                shutil.copytree(self.root / "payload", upstream / SHA)
+                (upstream / "current").symlink_to(SHA, target_is_directory=True)
+                if alter_manifest:
+                    manifest = upstream / SHA / "pm0-manifest.json"
+                    manifest.write_bytes(manifest.read_bytes() + b" ")
+                shutil.copytree(verify_package.ROOT / "pm0", app / "pm0")
+                if alter_source:
+                    (app / "pm0/app.py").write_bytes(b"tampered Python source")
+                desktop = extracted / "usr/share/APPLaunch/applications/pm0.desktop"
+                desktop.parent.mkdir(parents=True)
+                desktop.write_text("[Desktop Entry]\nName=PM-Zero\n")
+                icon = extracted / "usr/share/APPLaunch/share/images/pm0.png"
+                icon.parent.mkdir(parents=True)
+                shutil.copy2(verify_package.ROOT / "packaging/icon.png", icon)
+                if alter_icon:
+                    icon.write_bytes(b"altered icon")
+                rules = extracted / "usr/lib/udev/rules.d/pm0.rules"
+                rules.parent.mkdir(parents=True)
+                shutil.copy2(verify_package.ROOT / "packaging/pm0.rules", rules)
+                if alter_rules:
+                    rules.write_bytes(b"altered rules")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return run
+
+        verified = verify_package.verify(self.bundle, self.deb, self.ref, "b" * 40,
+                                         runner=extracted_runner())
+        self.assertEqual(verified["upstream_sha"], SHA)
+        self.assertEqual(verified["pm0_version"], __version__)
+        self.assertEqual(verified["package_sha256"],
+                         hashlib.sha256(self.deb.read_bytes()).hexdigest())
+        self.assertEqual(verified["bundle_manifest_sha256"],
+                         hashlib.sha256((self.root / "payload/pm0-manifest.json").read_bytes()).hexdigest())
+        with self.assertRaisesRegex(verify_package.PackageVerificationError, "Packaged PM0 source differs"):
+            verify_package.verify(self.bundle, self.deb, self.ref, "b" * 40,
+                                  runner=extracted_runner(alter_source=True))
+        with self.assertRaisesRegex(verify_package.PackageVerificationError, "Embedded bundle manifest differs"):
+            verify_package.verify(self.bundle, self.deb, self.ref, "b" * 40,
+                                  runner=extracted_runner(alter_manifest=True))
+        with self.assertRaisesRegex(verify_package.PackageVerificationError, "icon differs"):
+            verify_package.verify(self.bundle, self.deb, self.ref, "b" * 40,
+                                  runner=extracted_runner(alter_icon=True))
+        with self.assertRaisesRegex(verify_package.PackageVerificationError, "USB access rules differ"):
+            verify_package.verify(self.bundle, self.deb, self.ref, "b" * 40,
+                                  runner=extracted_runner(alter_rules=True))
+
+
+if __name__ == "__main__":
+    unittest.main()
