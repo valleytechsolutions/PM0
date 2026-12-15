@@ -12,6 +12,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -27,6 +28,7 @@ from pm0.updater import GENERATED_LUA_MODULES, MANIFEST, SOURCE_REPO, load_manif
 
 
 _SHA1 = re.compile(r"[0-9a-f]{40}\Z")
+MIN_VERIFY_STAGE_BYTES = 512 * 1024 * 1024
 
 
 class PackageVerificationError(RuntimeError):
@@ -115,6 +117,21 @@ def _verify_python_source(installed: Path) -> None:
             raise PackageVerificationError(f"Packaged PM0 source differs: {relative}")
 
 
+def _verification_parent(deb: Path) -> Path:
+    """Place extracted package data on disk when the default temp volume is small."""
+    temporary = Path(tempfile.gettempdir()).resolve()
+    required = max(MIN_VERIFY_STAGE_BYTES, deb.stat().st_size * 6)
+    if shutil.disk_usage(temporary).free >= required:
+        return temporary
+    package_directory = deb.parent.resolve()
+    if shutil.disk_usage(package_directory).free < required:
+        raise PackageVerificationError(
+            f"Need at least {required // (1024 * 1024)} MiB free to verify {deb.name} "
+            f"in either {temporary} or {package_directory}"
+        )
+    return package_directory
+
+
 def verify(bundle: Path, deb: Path, source_ref: Path, pm0_commit: str,
            *, runner=subprocess.run) -> dict[str, object]:
     """Check the .deb, its embedded bundle, and its PM0 Python files."""
@@ -145,7 +162,8 @@ def verify(bundle: Path, deb: Path, source_ref: Path, pm0_commit: str,
     if not all(name in dependencies for name in ("python3 (>= 3.11)", "python3-pil", "bluez")):
         raise PackageVerificationError("Debian package is missing required runtime dependencies")
 
-    with tempfile.TemporaryDirectory(prefix="pm0-package-verify-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="pm0-package-verify-",
+                                     dir=_verification_parent(deb)) as temporary:
         extracted = Path(temporary)
         runner(["dpkg-deb", "--extract", str(deb), str(extracted)], check=True)
         app_root = extracted / "usr/share/APPLaunch/apps/pm0"

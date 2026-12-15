@@ -15,8 +15,8 @@ verified. Do not publish an AppStore package on host evidence alone.
 - [ ] On the stock Cardputer Zero, record `cat /etc/os-release`,
   `dpkg --print-architecture`, `python3 --version`, and `df -h /`.
   Copy the package and its `.sha256` file to the device and run
-  `sha256sum -c pm0_0.1.21_arm64.deb.sha256` before installation.
-  Run `sudo apt install --simulate --no-remove ./pm0_0.1.21_arm64.deb`; confirm that its
+  `sha256sum -c pm0_0.1.22_arm64.deb.sha256` before installation.
+  Run `sudo apt install --simulate --no-remove ./pm0_0.1.22_arm64.deb`; confirm that its
   dependencies resolve and that no unrelated packages would be removed. Save
   the output. CI simulates installation on Debian Trixie ARM64, which does not
   prove resolution on the device's exact stock image.

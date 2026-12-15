@@ -1,6 +1,6 @@
 # PM-Zero (PM0)
 
-PM-Zero, shown as PM0 on its compact screen and icon, is a Cardputer Zero interface for the [RfidResearchGroup Proxmark3](https://github.com/RfidResearchGroup/proxmark3) client. It gives the handheld a searchable command catalog, a persistent interactive console, device connection controls, upstream bundle updates, and guided firmware flashing. The client still executes the upstream commands and scripts; PM0 does not rename or reinterpret them. Its five-point black and gold crown is a distinct PM0 mark.
+PM-Zero, shown as PM0 on its compact screen and icon, is a Cardputer Zero interface for the [RfidResearchGroup Proxmark3](https://github.com/RfidResearchGroup/proxmark3) client. It gives the handheld a searchable command catalog, a persistent interactive console, device connection controls, upstream bundle updates, and guided firmware flashing. The client still executes the upstream commands and scripts; PM0 does not rename or reinterpret them. Its three-point black and gold crown is a distinct PM0 mark.
 
 This is a public source preview. PM0 has launched offline on a stock Cardputer Zero, and an RDV4.01 has passed USB enumeration and read-only identity checks. Firmware flashing, BlueShark, BWM, and Proxmark 5 operation still need physical acceptance. Host tests and a command catalog do not establish that every command or transport works on real hardware. Gh0st OS and generic Proxmark3 hardware remain later validation targets.
 
@@ -59,11 +59,11 @@ python3 tools/build_deb.py --compression gzip \
   --bundle /path/to/pm0-bundle-<upstream-sha>-arm64.tar.gz
 ```
 
-For this checkout, the output is `build/pm0_0.1.21_arm64.deb`. Verify its SHA-256 sidecar, then sideload the locally built package onto the Cardputer Zero and install it:
+For this checkout, the output is `build/pm0_0.1.22_arm64.deb`. Verify its SHA-256 sidecar, then sideload the locally built package onto the Cardputer Zero and install it:
 
 ```sh
-sha256sum -c pm0_0.1.21_arm64.deb.sha256
-sudo apt install --no-remove ./pm0_0.1.21_arm64.deb
+sha256sum -c pm0_0.1.22_arm64.deb.sha256
+sudo apt install --no-remove ./pm0_0.1.22_arm64.deb
 sudo udevadm control --reload-rules
 ```
 

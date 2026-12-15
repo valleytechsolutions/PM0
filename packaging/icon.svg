@@ -1,16 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Gold PM0 crown on black">
-  <rect x="16" y="16" width="480" height="480" rx="88" fill="#090A0B"/>
-  <rect x="26" y="26" width="460" height="460" rx="78" fill="none" stroke="#9D6A24" stroke-width="5"/>
-  <!-- Five sharp points and a low curved base form a distinct PM0 crown. -->
-  <path d="M91 164 135 242 169 132 213 217 256 94 299 217 343 132 377 242 421 164 392 315Q256 345 120 315Z"
-        fill="#F2BE58" stroke="#A66B20" stroke-width="7" stroke-linejoin="round"/>
-  <path d="M256 99 299 217 256 280Z" fill="#D99632" opacity=".55"/>
-  <path d="M122 288Q256 313 390 288" fill="none" stroke="#090A0B" stroke-width="13"/>
-  <path d="M126 318Q256 344 386 318" fill="none" stroke="#FFE3A5" stroke-width="6"/>
-  <rect x="151" y="360" width="58" height="50" rx="24" fill="#F2BE58"/>
-  <rect x="151" y="360" width="19" height="69" fill="#F2BE58"/>
-  <rect x="170" y="377" width="20" height="17" rx="8" fill="#090A0B"/>
-  <path d="M224 429V360h19l13 22 13-22h19v69h-19v-37l-13 22-13-22v37z" fill="#F2BE58"/>
-  <ellipse cx="337" cy="394.5" rx="28" ry="35" fill="#F2BE58"/>
-  <ellipse cx="337" cy="394.5" rx="10" ry="18" fill="#090A0B"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Three-point gold PM0 crown on black">
+  <rect x="8" y="8" width="495" height="495" rx="46" fill="#080808"/>
+  <rect x="17" y="17" width="477" height="477" rx="38" fill="none" stroke="#F5B72E" stroke-width="9"/>
+  <path d="M62 151 170 222 256 78 342 222 450 151 417 308H95Z" fill="#F5B72E"/>
+  <rect x="87" y="292" width="338" height="146" fill="#080808"/>
+  <rect x="102" y="311" width="308" height="113" fill="#F5B72E"/>
+  <path d="M128 329H179L199 337 208 352V370L198 385 179 391H151V407H128Z" fill="#080808"/>
+  <path d="M151 347H179L186 350 188 355V365L185 371 178 374H151Z" fill="#F5B72E"/>
+  <path d="M220 407V329H244L256 357 268 329H292V407H271V370L256 395 241 370V407Z" fill="#080808"/>
+  <ellipse cx="346.5" cy="368.5" rx="39.5" ry="40.5" fill="#080808"/>
+  <ellipse cx="346.5" cy="368.5" rx="14.5" ry="20.5" fill="#F5B72E"/>
+  <path d="M329 392 364 345" fill="none" stroke="#080808" stroke-width="10"/>
 </svg>

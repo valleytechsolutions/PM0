@@ -2378,13 +2378,14 @@ class App:
         image = Image.new("RGB", (WIDTH, HEIGHT), t.background)
         draw = ImageDraw.Draw(image)
         draw.rectangle((0, 0, WIDTH, 23), fill=t.panel)
-        draw.rounded_rectangle((2, 1, 76, 22), radius=4, fill="#090A0B",
-                               outline="#9D6A24", width=1)
-        draw.polygon(((6, 7), (9, 13), (11, 5), (14, 11), (17, 3),
-                      (20, 11), (22, 5), (24, 13), (27, 7), (25, 17), (8, 17)),
-                     fill="#F2BE58")
-        draw.line(((8, 15), (25, 15)), fill="#090A0B", width=1)
-        draw.text((34, 4), "PM0", font=TITLE, fill="#F2BE58")
+        draw.rounded_rectangle((2, 1, 76, 22), radius=4, fill="#080808",
+                               outline="#F5B72E", width=1)
+        # A compact, pixel-aligned version of the three-point PM0 crown.
+        draw.polygon(((6, 6), (12, 13), (17, 6), (22, 13), (28, 6),
+                      (28, 19), (6, 19)), fill="#F5B72E")
+        draw.line(((7, 15), (27, 15)), fill="#080808", width=2)
+        draw.rectangle((30, 4, 72, 19), fill="#F5B72E")
+        draw.text((34, 4), "PM0", font=TITLE, fill="#080808")
         status = self.active.label if self.active else "Offline"
         draw.text((83, 6), _fit(draw, status, 175, SMALL), font=SMALL, fill=t.muted)
         draw.text((269, 6), __version__, font=SMALL, fill=t.muted)
