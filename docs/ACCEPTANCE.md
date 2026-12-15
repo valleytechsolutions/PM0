@@ -10,6 +10,29 @@ Host unit tests and an ARM64 package build do not establish hardware acceptance.
 Public source availability does not mean the device features are physically
 verified. Do not publish an AppStore package on host evidence alone.
 
+## Recorded physical evidence
+
+On 2026-12-15, PM0 0.1.23 (`079b6cd72979c031e763b96a745243b76eb1787f`)
+completed a USB OS-only migration of the owner's RDV4.01 on the stock Cardputer
+Zero. The selected RRG source was `c2bde38b30870ef98ef8bba6b6763f6b113b3d86`.
+PM0 verified the old v7 device's model and genuine RDV4 signature, then checked
+a new same-serial USB enumeration, bootloader 1.0.0, and 512 KiB chip capacity.
+The guarded backend supplied one fullimage with no bootrom unlock flag.
+
+The upstream flasher exited 0 and read back all 475,427 written bytes. After a
+normal USB reconnect, `hw version` and `hw status` completed through the current
+client; PM0 reported `complete=true`, `os_match=true`, and `revision_match=true`.
+The OS became `v4.23346-1839-gc2bde38b3`, while bootrom remained
+`v4.21611-321-gc7b95a94e`. The fullimage SHA-256 was
+`486b3abd00f7a00a27287b25d0504478cd308867e7afbafded4dd77012cfd4a7`;
+the PM0 package SHA-256 was
+`77ea8472974001d1cfb13667f132c312266056bd81c42741bd28d4ed03317cd3`.
+
+This result covers the guarded backend and this USB migration. It does not
+complete the on-screen flash workflow, later firmware updates, bootrom writes,
+BlueShark, PM5/BWM, or recovery acceptance below. The separate smartcard module
+still reported v4.42 as outdated and was not updated by this operation.
+
 ## Environment and installation
 
 - [ ] On the stock Cardputer Zero, record `cat /etc/os-release`,

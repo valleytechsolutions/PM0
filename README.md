@@ -2,7 +2,7 @@
 
 PM-Zero, shown as PM0 on its compact screen and icon, is a Cardputer Zero interface for the [RfidResearchGroup Proxmark3](https://github.com/RfidResearchGroup/proxmark3) client. It gives the handheld a searchable command catalog, a persistent interactive console, device connection controls, upstream bundle updates, and guided firmware flashing. The client still executes the upstream commands and scripts; PM0 does not rename or reinterpret them. Its three-point black and gold crown is a distinct PM0 mark.
 
-This is a public source preview. PM0 has launched offline on a stock Cardputer Zero, and an RDV4.01 has passed USB enumeration and read-only identity checks. Firmware flashing, BlueShark, BWM, and Proxmark 5 operation still need physical acceptance. Host tests and a command catalog do not establish that every command or transport works on real hardware. Gh0st OS and generic Proxmark3 hardware remain later validation targets.
+This is a public source preview. PM0 has launched offline on a stock Cardputer Zero, and an RDV4.01 has passed USB enumeration, live identity checks, and an OS-only firmware migration through PM0's guarded flash backend. That migration passed upstream byte readback and exact OS revision verification; the original bootrom was retained. The complete on-screen flash workflow, bootrom updates, BlueShark, BWM, and Proxmark 5 operation still need physical acceptance. Host tests and a command catalog do not establish that every command or transport works on real hardware. Gh0st OS and generic Proxmark3 hardware remain later validation targets.
 
 ## What the app does
 
