@@ -99,7 +99,9 @@ class WorkflowTests(unittest.TestCase):
             ("hf_search", "hf search"),
             ("hf_14a_info", "hf 14a info -nsv"),
             ("mf_rdbl", "hf mf rdbl --blk 0 -k A0A1A2A3A4A5"),
+            ("mf_rdsc", "hf mf rdsc -s 0 -k A0A1A2A3A4A5"),
             ("mf_dump", "hf mf dump --4k -f classic.bin"),
+            ("mf_view", "hf mf view -f classic.bin"),
             ("mf_ndefread", "hf mf ndefread -v"),
             ("mfu_info", "hf mfu info"),
             ("mfu_rdbl", "hf mfu rdbl -b 4"),
@@ -113,13 +115,38 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(self.run_command(key, command), command)
         for key, command in (
             ("mf_rdbl", "hf mf rdbl"),
+            ("mf_rdsc", "hf mf rdsc -s"),
+            ("mf_rdsc", "hf mf rdsc -s 0 -k 1234"),
+            ("mf_view", "hf mf view"),
             ("mfu_rdbl", "hf mfu rdbl --blk 4"),
             ("trace_save", "trace save -1"),
             ("hf_14a_apdu", "hf 14a apdu -d 0GG0"),
+            ("hf_14a_apdu", "hf 14a apdu -d 00A40400"),
+            ("hf_14a_apdu", "hf 14a apdu -sk -d 00A40400"),
         ):
             with self.subTest(key=key, command=command), self.assertRaises(ValueError):
                 self.run_command(key, command)
         self.assertTrue(self.workflows["hf_14a_apdu"].requires_confirmation)
+
+    def test_desfire_read_guides_require_explicit_application_and_file(self):
+        for key, command in (
+            ("des_info", "hf mfdes info"),
+            ("des_version", "hf mfdes getversion --dfname D2760000850100"),
+            ("des_apps", "hf mfdes lsapp --files --no-auth"),
+            ("des_settings", "hf mfdes getfilesettings --aid 123456 --fid 01 --no-auth"),
+            ("des_read", "hf mfdes read --aid 123456 --fid 01 --no-auth"),
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(self.run_command(key, command), command)
+                self.assertFalse(self.workflows[key].requires_confirmation)
+        for key, command in (
+            ("des_settings", "hf mfdes getfilesettings --aid 123456"),
+            ("des_settings", "hf mfdes getfilesettings --aid 12 --fid 01"),
+            ("des_read", "hf mfdes read --aid 123456 --fid GG"),
+            ("des_read", "hf mfdes read --fid 01"),
+        ):
+            with self.subTest(key=key, command=command), self.assertRaises(ValueError):
+                self.run_command(key, command)
 
     def test_classic_write_and_restore_require_complete_values(self):
         block = "hf mf wrbl --blk 1 -d 000102030405060708090a0b0c0d0e0f"

@@ -55,7 +55,8 @@ verified. Do not publish an AppStore package on host evidence alone.
   selected USB or Bluetooth connection is used. With owned test tags, check
   LF search, continuous EM410x/HID and ISO14443-A reading, HF/LF capture,
   `trace save`, `data save`, and trace review, iCLASS reader/dump, Classic key
-  recovery and key check, Classic/Ultralight reads and dumps, all three NDEF
+  recovery and key check, Classic block/sector reads and dumps, offline
+  `hf mf view -f` of a saved dump, Ultralight reads and dumps, all three NDEF
   read paths, and APDU/EMV reads against raw console output. Check the saved
   binary trace, LF samples, or card dump separately from the field session
   text; a text save alone does not establish a device capture.
@@ -65,6 +66,15 @@ verified. Do not publish an AppStore package on host evidence alone.
   and an on-device confirmation. Check that the UID guide rejects malformed
   values and the wipe option; if a UID write is tested, read the card again to
   verify its actual UID and memory on the intended target.
+- [ ] With an owned DESFire test card, compare the RRG `hf mfdes info`,
+  `getversion`, `lsapp`, `getfilesettings`, and `read` guide output against the
+  raw client. Confirm file guides reject a missing or malformed 3-byte AID or
+  1-byte file ID, and distinguish a card's authentication refusal from an empty
+  file. The RaspyJack DESFire screen uses a different reader transport.
+- [ ] Run one ISO14443-A APDU guide on a permitted card. Confirm its command
+  selects the card with `-s` and drops the RF field afterward; reject a guided
+  `-k` command that would leave the field active. Compare the complete response
+  and status words with the raw upstream console.
 - [ ] With no Proxmark selected, use the guides for `trace list`, `data save`,
   and `trace save -1 -f NAME`; confirm other device-dependent guides stay
   blocked. Switch to an older verified client bundle and confirm a guide

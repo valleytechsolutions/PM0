@@ -87,9 +87,15 @@ WORKFLOWS: tuple[Workflow, ...] = (
     Workflow("mf_rdbl", "Read Classic block", "hf mf rdbl", "hf mf rdbl --blk ",
              "Read one MIFARE Classic block with the upstream client.",
              "read", "Enter a decimal block after --blk; add -k if authentication needs a key.", "Read and save"),
+    Workflow("mf_rdsc", "Read Classic sector", "hf mf rdsc", "hf mf rdsc -s ",
+             "Read one MIFARE Classic sector with the upstream client.",
+             "read", "Enter a decimal sector after -s; add -k with a 6-byte key if required.", "Read and save"),
     Workflow("mf_dump", "Dump Classic card", "hf mf dump", "hf mf dump",
              "Save a MIFARE Classic memory dump with available keys.",
              "read", "Select --mini, --1k, --2k, or --4k if needed; add -f for a filename.", "Read and save"),
+    Workflow("mf_view", "View Classic dump", "hf mf view", "hf mf view -f ",
+             "Inspect a saved MIFARE Classic dump file using the upstream client, even offline.",
+             "read", "Enter a .bin, .eml, or .json dump filename after -f.", "Read and save"),
     Workflow("magic_csave", "Save magic card dump", "hf mf csave", "hf mf csave -f ",
              "Read a compatible magic Classic card into a named dump file using the upstream client.",
              "read", "Enter a filename after -f; match the card size and wakeup mode shown by hf mf info.", "Read and save"),
@@ -102,12 +108,29 @@ WORKFLOWS: tuple[Workflow, ...] = (
     Workflow("mfu_info", "Inspect Ultralight", "hf mfu info", "hf mfu info",
              "Show Ultralight or NTAG details using the upstream client.",
              "read", "Place one Ultralight or NTAG card on the HF antenna.", "Identify"),
+    Workflow("des_info", "Inspect DESFire card", "hf mfdes info", "hf mfdes info",
+             "Show the upstream DESFire card identity and available information.",
+             "read", "Place one DESFire card on the HF antenna.", "Identify"),
+    Workflow("des_version", "Read DESFire version", "hf mfdes getversion", "hf mfdes getversion",
+             "Request DESFire GetVersion and display the upstream card type details.",
+             "read", "Add --dfname only when selecting a known ISO DF name.", "Identify"),
     Workflow("mfu_rdbl", "Read Ultralight page", "hf mfu rdbl", "hf mfu rdbl -b ",
              "Read one Ultralight or NTAG page.",
              "read", "Enter the decimal page number after -b.", "Read and save"),
     Workflow("mfu_dump", "Dump Ultralight tag", "hf mfu dump", "hf mfu dump",
              "Save Ultralight or NTAG memory with the upstream client.",
              "read", "Add -f for a filename; add -k if authentication is needed.", "Read and save"),
+    Workflow("des_apps", "List DESFire applications", "hf mfdes lsapp", "hf mfdes lsapp",
+             "List applications using the upstream DESFire command.",
+             "read", "Authentication may be required; --no-auth works only when card settings permit it.", "Read and save"),
+    Workflow("des_settings", "Inspect DESFire file", "hf mfdes getfilesettings",
+             "hf mfdes getfilesettings --aid  --fid ",
+             "Read the settings of one file within a named DESFire application.",
+             "read", "Enter a 3-byte AID and 1-byte file ID; add authentication options if required.", "Read and save"),
+    Workflow("des_read", "Read DESFire file", "hf mfdes read",
+             "hf mfdes read --aid  --fid ",
+             "Read one selected DESFire file with the upstream client.",
+             "read", "Enter a 3-byte AID and 1-byte file ID; inspect file settings before reading.", "Read and save"),
     Workflow("mfu_ndefread", "Read Ultralight NDEF", "hf mfu ndefread", "hf mfu ndefread",
              "Read NDEF records from an Ultralight or NTAG card.",
              "read", "Place one NDEF card on the HF antenna.", "Read and save"),
@@ -172,9 +195,9 @@ WORKFLOWS: tuple[Workflow, ...] = (
     Workflow("hf_14a_sim", "Emulate ISO14443-A", "hf 14a sim", "hf 14a sim -t ",
              "Emulate a selected ISO14443-A tag type until stopped.",
              "simulate", "Enter a type from 1 to 15 after -t; add --uid if needed.", "Emulate"),
-    Workflow("hf_14a_apdu", "Exchange ISO14443-A APDU", "hf 14a apdu", "hf 14a apdu -d ",
+    Workflow("hf_14a_apdu", "Exchange ISO14443-A APDU", "hf 14a apdu", "hf 14a apdu -s -d ",
              "Send an explicit APDU to a selected ISO14443-A card.",
-             "test", "Enter even-length APDU hex after -d; inspect the complete upstream reply.", "Advanced"),
+             "test", "Enter even-length APDU hex after -d; -s selects the card and this one-shot guide drops the field.", "Advanced"),
     Workflow("emv_reader", "Read EMV card", "emv reader", "emv reader",
              "Run the upstream EMV reader against a card on the HF antenna.",
              "read", "Place one compatible card on the HF antenna.", "Advanced"),
@@ -217,6 +240,12 @@ def _option_given(tokens: list[str], *names: str) -> bool:
                (len(name) == 2 and name.startswith("-") and
                 token.startswith(name) and len(token) > 2)
                for token in tokens for name in names)
+
+
+def _apdu_switch(tokens: list[str], short: str, long: str) -> bool:
+    """Recognize RRG's combined APDU switches, such as ``-st`` or ``-sk``."""
+    return _option_given(tokens, long) or any(
+        re.fullmatch(r"-[skte]+", token) and short in token[1:] for token in tokens)
 
 
 def _hex(value: str | None, *, length: int | None = None) -> bool:
@@ -294,6 +323,11 @@ def validate_workflow_command(workflow: Workflow, line: str) -> str:
             raise ValueError("Enter a decimal block number after --blk.")
         if workflow.key == "mf_wrbl" and not _hex(_option_value(args, "-d", "--data"), length=32):
             raise ValueError("Enter exactly 32 hexadecimal digits after -d for the 16-byte block.")
+    elif workflow.key == "mf_rdsc":
+        if not _decimal(_option_value(args, "-s", "--sec")):
+            raise ValueError("Enter a decimal sector number after -s.")
+        if _option_given(args, "-k", "--key") and not _hex(_option_value(args, "-k", "--key"), length=12):
+            raise ValueError("Enter exactly 6 hexadecimal key bytes after -k.")
     elif workflow.key in {"mfu_rdbl", "mfu_wrbl"}:
         if not _decimal(_option_value(args, "-b", "--block")):
             raise ValueError("Enter a decimal page number after -b.")
@@ -301,7 +335,12 @@ def validate_workflow_command(workflow: Workflow, line: str) -> str:
                 _hex(_option_value(args, "-d", "--data"), length=length)
                 for length in (8, 32)):
             raise ValueError("Enter 8 or 32 hexadecimal digits after -d for the Ultralight write.")
-    elif workflow.key in {"mf_restore", "mfu_restore", "magic_csave", "trace_save", "data_save", "em_brute"}:
+    elif workflow.key in {"des_settings", "des_read"}:
+        if not _hex(_option_value(args, "--aid"), length=6):
+            raise ValueError("Enter exactly 3 hexadecimal bytes after --aid.")
+        if not _hex(_option_value(args, "--fid"), length=2):
+            raise ValueError("Enter exactly 1 hexadecimal byte after --fid.")
+    elif workflow.key in {"mf_restore", "mfu_restore", "mf_view", "magic_csave", "trace_save", "data_save", "em_brute"}:
         if not _option_value(args, "-f", "--file"):
             raise ValueError("Enter a filename after -f.")
         if workflow.key == "magic_csave" and _option_given(args, "--emu"):
@@ -341,6 +380,10 @@ def validate_workflow_command(workflow: Workflow, line: str) -> str:
     elif workflow.key == "hf_14a_apdu":
         if not _hex(_option_value(args, "-d", "--data")):
             raise ValueError("Enter even-length APDU hex after -d.")
+        if not _apdu_switch(args, "s", "--select"):
+            raise ValueError("This one-shot APDU guide must select the card with -s.")
+        if _apdu_switch(args, "k", "--keep"):
+            raise ValueError("This one-shot APDU guide drops the RF field; remove -k.")
     elif workflow.key == "hf_14a_sim":
         tag_type = _option_value(args, "-t", "--type")
         if not _decimal(tag_type) or not 1 <= int(tag_type) <= 15:
