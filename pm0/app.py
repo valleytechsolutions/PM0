@@ -21,6 +21,7 @@ from .connections import bluetooth_connection_choices, pair_blueshark, pair_bwm,
 from .field_session import FieldSession
 from .key_activity import KeyActivity, KeyActivitySnapshot
 from .keys import Key, navigation
+from .saved_cards import export_record, export_saved_file, list_saved_files
 from .tag_records import (TagNotebook, TagRecord, clone_command, simulation_command,
                           compare_readback, readback_command)
 from .theme import THEMES, Theme, load_theme, save_theme, settings_path
@@ -37,6 +38,7 @@ MENU = (
     "Key activity",
     "Field workflows",
     "Tag notebook",
+    "Saved cards",
     "Quick actions",
     "Flash device",
     "Updates",
@@ -230,6 +232,7 @@ class App:
         self.pending_verification_tag: TagRecord | None = None
         self.last_clone_tag: TagRecord | None = None
         self.tag_return_screen = "home"
+        self.saved_file_path: Path | None = None
         self.verify_return_screen = "tag_detail"
         self.flash_plan = None
         self.pending_flash_choice = None
@@ -1074,12 +1077,58 @@ class App:
                 self._screen("tags", self.tag_index)
             elif key.char.lower() == "s":
                 self._save_tag_notebook("tag_detail")
+            elif key.char.lower() == "x" and record is not None:
+                self._export_tag_record(record)
             elif key.char.lower() == "c" and record is not None:
                 self._open_tag_action(record, clone=True)
             elif key.char.lower() == "e" and record is not None:
                 self._open_tag_action(record, clone=False)
             elif key.char.lower() == "v" and record is not None:
                 self._prepare_tag_verify(record, back="tag_detail")
+            elif key == "UP":
+                self.scroll = max(0, self.scroll - 1)
+            elif key == "DOWN":
+                self.scroll += 1
+            return
+        if self.screen == "saved_cards":
+            nav = navigation(key)
+            if key == "ESC":
+                self._screen("home")
+            elif nav == "UP":
+                self.row_index = (self.row_index - 1) % 2
+            elif nav == "DOWN":
+                self.row_index = (self.row_index + 1) % 2
+            elif nav == "ENTER":
+                if self.row_index == 0:
+                    self.tag_return_screen = "saved_cards"
+                    self._screen("tags")
+                else:
+                    self._screen("saved_files")
+            return
+        if self.screen == "saved_files":
+            files = self._saved_files()
+            nav = navigation(key)
+            if key == "ESC":
+                self._screen("saved_cards", 1)
+            elif nav == "UP" and files:
+                self.row_index = (self.row_index - 1) % len(files)
+            elif nav == "DOWN" and files:
+                self.row_index = (self.row_index + 1) % len(files)
+            elif nav.name in {"LEFT", "PAGEUP"} and files:
+                self.row_index = max(0, self.row_index - 5)
+            elif nav.name in {"RIGHT", "PAGEDOWN"} and files:
+                self.row_index = min(len(files) - 1, self.row_index + 5)
+            elif nav == "ENTER" and files:
+                self.saved_file_path = files[self.row_index]
+                self._screen("saved_file_detail")
+            return
+        if self.screen == "saved_file_detail":
+            if key == "ESC":
+                files = self._saved_files()
+                index = files.index(self.saved_file_path) if self.saved_file_path in files else 0
+                self._screen("saved_files", index)
+            elif key.char.lower() == "x" and self.saved_file_path is not None:
+                self._export_saved_file(self.saved_file_path)
             elif key == "UP":
                 self.scroll = max(0, self.scroll - 1)
             elif key == "DOWN":
@@ -1215,6 +1264,8 @@ class App:
                 elif item == "Tag notebook":
                     self.tag_return_screen = "home"
                     self._screen("tags")
+                elif item == "Saved cards":
+                    self._screen("saved_cards")
                 elif item == "Quick actions":
                     self._screen("quick")
                 elif item == "Flash device":
@@ -1742,6 +1793,32 @@ class App:
     def _tag_records(self) -> list[TagRecord]:
         return sorted(self.tag_notebook.records, key=lambda item: item.last_seen, reverse=True)
 
+    def _saved_file_dirs(self) -> tuple[Path, ...]:
+        return (Path.home() / ".proxmark3", self.workspace / "dumps")
+
+    def _saved_files(self) -> list[Path]:
+        return list_saved_files(self._saved_file_dirs())
+
+    def _export_tag_record(self, record: TagRecord) -> None:
+        try:
+            path = export_record(record, self.workspace)
+        except (OSError, ValueError) as exc:
+            self._show_output("Export failed", str(exc), back="tag_detail")
+        else:
+            self._show_output("ID exported", f"PM0 observation: {path}\n"
+                              "This is an identifier and its source evidence, not a memory dump.",
+                              back="tag_detail")
+
+    def _export_saved_file(self, source: Path) -> None:
+        try:
+            path, digest = export_saved_file(source, self._saved_file_dirs(), self.workspace)
+        except (OSError, ValueError) as exc:
+            self._show_output("Export failed", str(exc), back="saved_file_detail")
+        else:
+            self._show_output("File exported", f"Exact copy: {path}\nSHA-256: {digest}\n"
+                              "The adjacent .sha256 file verifies its bytes. No card format conversion was made.",
+                              back="saved_file_detail")
+
     def _save_tag_notebook(self, back: str) -> None:
         if self.tag_store_error is not None:
             self._show_output("Tag save blocked", "The existing notebook could not be loaded. Inspect its file in Files before saving new records: " + self.tag_store_error, back=back)
@@ -1968,9 +2045,37 @@ class App:
                     details += ("Clone and emulate require the exact supported tag data. "
                                 "Readback compares the ID reported by a new LF search.")
                 self._text_lines(draw, _wrap(draw, details, 300), top=48, visible=8)
-            self._footer(draw, "V readback  S save  Esc back" if record is not None
+            self._footer(draw, "V readback  X export  S save" if record is not None
                          and record.protocol == "ISO14443A" else
-                         "C clone  E emulate  V readback  S save")
+                         "C clone  E emulate  V readback  X export")
+        elif self.screen == "saved_cards":
+            self._title(draw, "Saved cards")
+            self._list(draw, ["Observed IDs", "RRG saved files"], self.row_index,
+                       top=47, row_height=20, visible=5)
+            self._footer(draw, "Enter browse  Esc back")
+        elif self.screen == "saved_files":
+            self._title(draw, "RRG saved files")
+            files = self._saved_files()
+            if files:
+                self._list(draw, [path.name for path in files], self.row_index,
+                           top=47, row_height=20, visible=5, page_aligned=True)
+            else:
+                draw.text((8, 55), "No saved files in default paths.", font=FONT, fill=t.muted)
+                draw.text((8, 75), "Check ~/.proxmark3 or PM0/dumps.", font=SMALL, fill=t.muted)
+            self._footer(draw, "Left/Right page  Enter inspect")
+        elif self.screen == "saved_file_detail":
+            path = self.saved_file_path
+            self._title(draw, path.name if path else "Saved file")
+            if path is not None:
+                try:
+                    size = path.stat().st_size
+                    details = (f"Name: {path.name}\nBytes: {size}\nSource: {path}\n\n"
+                               "X copies this file byte for byte to PM0/exports with a SHA-256 sidecar. "
+                               "No card type or conversion is inferred from the filename.")
+                except OSError as exc:
+                    details = f"File unavailable: {exc}"
+                self._text_lines(draw, _wrap(draw, details, 300), top=48, visible=8)
+            self._footer(draw, "X export exact file  Esc back")
         elif self.screen == "quick":
             self._title(draw, "Quick actions")
             self._list(draw, [label for label, _ in QUICK], self.row_index, top=47, row_height=20, visible=5)

@@ -59,6 +59,12 @@ verified. Do not publish an AppStore package on host evidence alone.
   read paths, and APDU/EMV reads against raw console output. Check the saved
   binary trace, LF samples, or card dump separately from the field session
   text; a text save alone does not establish a device capture.
+- [ ] On a compatible sacrificial magic Classic card, compare `hf mf info`,
+  `hf mf cview`, and a named `hf mf csave -f NAME` dump with the raw upstream
+  client. Check that `hf mf cload` requires an explicit file or emulator source
+  and an on-device confirmation. Check that the UID guide rejects malformed
+  values and the wipe option; if a UID write is tested, read the card again to
+  verify its actual UID and memory on the intended target.
 - [ ] With no Proxmark selected, use the guides for `trace list`, `data save`,
   and `trace save -1 -f NAME`; confirm other device-dependent guides stay
   blocked. Switch to an older verified client bundle and confirm a guide
@@ -72,6 +78,14 @@ verified. Do not publish an AppStore package on host evidence alone.
   notebook. Field S must save terminal text without saving notebook IDs.
   Restart PM0 and verify the saved entries reload. Check malformed,
   ambiguous, and missing decoder output does not create a tag record.
+- [ ] Open Saved cards offline. Browse notebook IDs and exact RRG save files in
+  the upstream default `~/.proxmark3` folder and PM0/dumps. Confirm a custom
+  upstream save path can be copied into PM0/dumps for browsing. Export one ID
+  with X and confirm the output is PM0 observation JSON with its original
+  evidence, clearly identified as an ID rather than card memory. Export one
+  upstream binary dump with X, compare every copied byte to its source, and
+  check its SHA-256 sidecar. Confirm the browser ignores symlinks and does not
+  alter the source. Do not treat either export as a Flipper `.nfc` conversion.
 - [ ] Before any LF or HF tag write or active reader test, confirm missing or
   malformed input is rejected and Esc cancels without sending a command. On
   a sacrificial writable tag and isolated test reader, exercise the explicit

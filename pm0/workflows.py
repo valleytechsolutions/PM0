@@ -57,6 +57,9 @@ WORKFLOWS: tuple[Workflow, ...] = (
     Workflow("mf_info", "Inspect Classic card", "hf mf info", "hf mf info",
              "Show MIFARE Classic card details and upstream magic-card checks.",
              "read", "Place one Classic card on the HF antenna.", "Identify"),
+    Workflow("magic_cview", "Inspect magic card memory", "hf mf cview", "hf mf cview",
+             "Read a compatible magic Classic card with the upstream client. Run hf mf info first to identify its capabilities.",
+             "read", "Select --mini, --1k, --2k, or --4k to match the card; --gdm uses the alternate wakeup.", "Read and save"),
     Workflow("hf_sniff", "Capture HF traffic", "hf 14a sniff", "hf 14a sniff",
              "Capture ISO14443-A traffic between a card and reader.",
              "capture", "Use trace list -t 14a to inspect the resulting trace.", "Capture"),
@@ -87,6 +90,9 @@ WORKFLOWS: tuple[Workflow, ...] = (
     Workflow("mf_dump", "Dump Classic card", "hf mf dump", "hf mf dump",
              "Save a MIFARE Classic memory dump with available keys.",
              "read", "Select --mini, --1k, --2k, or --4k if needed; add -f for a filename.", "Read and save"),
+    Workflow("magic_csave", "Save magic card dump", "hf mf csave", "hf mf csave -f ",
+             "Read a compatible magic Classic card into a named dump file using the upstream client.",
+             "read", "Enter a filename after -f; match the card size and wakeup mode shown by hf mf info.", "Read and save"),
     Workflow("mf_ndefread", "Read Classic NDEF", "hf mf ndefread", "hf mf ndefread",
              "Read NDEF data from a MIFARE Classic card.",
              "read", "Place a Classic NDEF card on the HF antenna.", "Read and save"),
@@ -123,6 +129,12 @@ WORKFLOWS: tuple[Workflow, ...] = (
     Workflow("mf_restore", "Restore Classic dump", "hf mf restore", "hf mf restore -f ",
              "Write a saved MIFARE Classic dump to a compatible target.",
              "write", "Enter the dump filename after -f and confirm the target card type.", "Write"),
+    Workflow("magic_cload", "Load magic card dump", "hf mf cload", "hf mf cload -f ",
+             "Write a saved Classic dump or emulator memory to a compatible magic card.",
+             "write", "Enter -f FILE or replace it with --emu; check the target's magic type and memory size first.", "Write"),
+    Workflow("magic_csetuid", "Set magic card UID", "hf mf csetuid", "hf mf csetuid -u ",
+             "Change the UID of a compatible magic Classic card. This guide does not offer the wipe option.",
+             "write", "Enter a 4- or 7-byte UID after -u; optional -a ATQA and -s SAK must be hex.", "Write"),
     Workflow("mf_ndefwrite", "Write Classic NDEF", "hf mf ndefwrite", "hf mf ndefwrite -d ",
              "Write raw NDEF bytes or a raw NDEF file to a Classic card.",
              "write", "Enter raw hex after -d or a filename after -f.", "Write"),
@@ -289,9 +301,28 @@ def validate_workflow_command(workflow: Workflow, line: str) -> str:
                 _hex(_option_value(args, "-d", "--data"), length=length)
                 for length in (8, 32)):
             raise ValueError("Enter 8 or 32 hexadecimal digits after -d for the Ultralight write.")
-    elif workflow.key in {"mf_restore", "mfu_restore", "trace_save", "data_save", "em_brute"}:
+    elif workflow.key in {"mf_restore", "mfu_restore", "magic_csave", "trace_save", "data_save", "em_brute"}:
         if not _option_value(args, "-f", "--file"):
             raise ValueError("Enter a filename after -f.")
+        if workflow.key == "magic_csave" and _option_given(args, "--emu"):
+            raise ValueError("This guide saves a file; remove --emu to avoid changing emulator memory.")
+    elif workflow.key == "magic_cload":
+        filename = _option_value(args, "-f", "--file")
+        emulator = _option_given(args, "--emu")
+        if bool(filename) == emulator:
+            raise ValueError("Choose exactly one source: a filename after -f or --emu.")
+    elif workflow.key == "magic_csetuid":
+        uid = _option_value(args, "-u", "--uid")
+        if not any(_hex(uid, length=length) for length in (8, 14)):
+            raise ValueError("Enter a 4- or 7-byte hexadecimal UID after -u.")
+        if _option_given(args, "-a", "--atqa") and not _hex(
+                _option_value(args, "-a", "--atqa"), length=4):
+            raise ValueError("Enter exactly 2 hexadecimal bytes after -a for ATQA.")
+        if _option_given(args, "-s", "--sak") and not _hex(
+                _option_value(args, "-s", "--sak"), length=2):
+            raise ValueError("Enter exactly 1 hexadecimal byte after -s for SAK.")
+        if _option_given(args, "-w", "--wipe"):
+            raise ValueError("This guided UID change excludes wipe. Use All commands to inspect that option.")
     elif workflow.key in {"mf_ndefwrite", "hf_14a_ndefwrite"}:
         data = _option_value(args, "-d")
         filename = _option_value(args, "-f", "--file")

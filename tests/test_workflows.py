@@ -141,6 +141,39 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(key=key, command=command), self.assertRaises(ValueError):
                 self.run_command(key, command)
 
+    def test_magic_card_guides_use_native_commands_and_guard_writes(self):
+        self.assertEqual(self.run_command("magic_cview", "hf mf cview --4k --gdm"),
+                         "hf mf cview --4k --gdm")
+        self.assertEqual(self.run_command("magic_csave", "hf mf csave --1k -f test-card"),
+                         "hf mf csave --1k -f test-card")
+        with self.assertRaisesRegex(ValueError, "filename"):
+            self.run_command("magic_csave", "hf mf csave --1k")
+        with self.assertRaisesRegex(ValueError, "remove --emu"):
+            self.run_command("magic_csave", "hf mf csave -f test-card --emu")
+
+        for line in ("hf mf cload --1k -f test-card.bin", "hf mf cload --gdm --emu"):
+            with self.subTest(line=line):
+                self.assertEqual(self.run_command("magic_cload", line), line)
+        for line in ("hf mf cload", "hf mf cload -f", "hf mf cload -f test-card.bin --emu"):
+            with self.subTest(line=line), self.assertRaisesRegex(ValueError, "one source"):
+                self.run_command("magic_cload", line)
+
+        for line in ("hf mf csetuid -u 01020304",
+                     "hf mf csetuid --uid 01020304050607 -a 0004 -s 08 --gdm"):
+            with self.subTest(line=line):
+                self.assertEqual(self.run_command("magic_csetuid", line), line)
+        for line in ("hf mf csetuid", "hf mf csetuid -u 010203",
+                     "hf mf csetuid -u 0102030Z",
+                     "hf mf csetuid -u 01020304 -a 000",
+                     "hf mf csetuid -u 01020304 -s 0008",
+                     "hf mf csetuid -u 01020304 -w"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                self.run_command("magic_csetuid", line)
+        self.assertFalse(self.workflows["magic_cview"].requires_confirmation)
+        self.assertFalse(self.workflows["magic_csave"].requires_confirmation)
+        self.assertTrue(self.workflows["magic_cload"].requires_confirmation)
+        self.assertTrue(self.workflows["magic_csetuid"].requires_confirmation)
+
     def test_ultralight_write_uses_current_block_option_and_data_sizes(self):
         for data in ("01234567", "000102030405060708090A0B0C0D0E0F"):
             line = f"hf mfu wrbl -b 4 -d {data}"
