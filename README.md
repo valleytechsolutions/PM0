@@ -59,11 +59,11 @@ python3 tools/build_deb.py --compression gzip \
   --bundle /path/to/pm0-bundle-<upstream-sha>-arm64.tar.gz
 ```
 
-For this checkout, the output is `build/pm0_0.1.22_arm64.deb`. Verify its SHA-256 sidecar, then sideload the locally built package onto the Cardputer Zero and install it:
+For this checkout, the output is `build/pm0_0.1.23_arm64.deb`. Verify its SHA-256 sidecar, then sideload the locally built package onto the Cardputer Zero and install it:
 
 ```sh
-sha256sum -c pm0_0.1.22_arm64.deb.sha256
-sudo apt install --no-remove ./pm0_0.1.22_arm64.deb
+sha256sum -c pm0_0.1.23_arm64.deb.sha256
+sudo apt install --no-remove ./pm0_0.1.23_arm64.deb
 sudo udevadm control --reload-rules
 ```
 

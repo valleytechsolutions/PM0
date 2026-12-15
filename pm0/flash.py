@@ -460,12 +460,31 @@ def probe_device(client: Path, port: str, *, timeout: float = 20.0,
             raise FlashError("Legacy RDV4 migration requires a direct USB endpoint")
         original_usb = first_usb
         original_generation = first_generation
-        try:
-            result = runner([str(legacy), "--port", port, "--command", "hw version"],
-                            cwd=legacy.parent, capture_output=True, text=True,
-                            timeout=timeout, check=False)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise FlashError(f"Legacy RDV4 read-only identity probe failed: {exc}") from exc
+        legacy_argv = [str(legacy), "--port", port, "--command", "hw version"]
+        for attempt in range(2):
+            try:
+                result = runner(legacy_argv, cwd=legacy.parent, capture_output=True,
+                                text=True, timeout=timeout, check=False)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise FlashError(f"Legacy RDV4 read-only identity probe failed: {exc}") from exc
+            if result.returncode == 0:
+                break
+            if attempt == 0:
+                # The older client can lose the first USB-CDC handoff after
+                # the current client closes. Retry only this read-only query,
+                # and only while the original serial and enumeration persist.
+                if (original_usb is None or not original_usb.serial
+                        or original_generation is None):
+                    raise FlashError("Legacy RDV4 retry requires a stable USB serial and enumeration")
+                interim_usb = probe_usb_identity(port)
+                interim_generation = usb_enumeration_generation(port)
+                _require_stable_usb_probe(original_usb, original_generation,
+                                          interim_usb, interim_generation)
+                time.sleep(1.0)
+                retry_usb = probe_usb_identity(port)
+                retry_generation = usb_enumeration_generation(port)
+                _require_stable_usb_probe(original_usb, original_generation,
+                                          retry_usb, retry_generation)
         if result.returncode != 0:
             raise FlashError("Legacy RDV4 read-only client could not complete hw version")
         with legacy.open("rb") as handle:

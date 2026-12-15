@@ -228,6 +228,93 @@ class FlashTests(unittest.TestCase):
             self.assertTrue(all(step.argv[0] == str(bundle.client) for step in plan.steps))
             self.assertIn("older v7 firmware", " ".join(plan.instructions))
 
+    def test_v7_read_only_probe_retries_once_after_failed_usb_handoff(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            bundle = add_legacy_probe(updater.extract_bundle(make_bundle(folder), folder / "extracted").path)
+            identity = SimpleNamespace(vendor_id="9ac4", product_id="4b8f",
+                                       product="ProxMark-3", serial="serial-1")
+            replies = iter((
+                subprocess.CompletedProcess([], 1, "", "Capabilities structure version (v7 != v13)"),
+                subprocess.CompletedProcess([], 1, "", "Temporary USB-CDC handoff failure"),
+                subprocess.CompletedProcess([], 0, "Device.................... RDV4", ""),
+                subprocess.CompletedProcess([], 0,
+                                            "Signature............... ( ok )\n"
+                                            "Genuine Proxmark3 RDV4 signature detected", ""),
+            ))
+            calls = []
+
+            def run(argv, **kwargs):
+                calls.append(tuple(argv))
+                return next(replies)
+
+            with mock.patch.object(flash, "probe_usb_identity", return_value=identity), \
+                 mock.patch.object(flash, "usb_enumeration_generation", return_value="usb:1"), \
+                 mock.patch.object(flash.time, "sleep") as delay:
+                device = flash.probe_device(bundle.client, "/dev/ttyACM0",
+                                            legacy_rdv4_bundle=bundle, runner=run)
+            self.assertEqual(device.probe_kind, "legacy_rdv4_v7")
+            self.assertEqual(device.usb_serial, "serial-1")
+            self.assertEqual([call[-1] for call in calls],
+                             ["hw version", "hw version", "hw version", "mem info"])
+            self.assertEqual(calls[1], calls[2])
+            delay.assert_called_once_with(1.0)
+
+    def test_v7_retry_refuses_changed_usb_serial_or_enumeration(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            bundle = add_legacy_probe(updater.extract_bundle(make_bundle(folder), folder / "extracted").path)
+            identity = SimpleNamespace(vendor_id="9ac4", product_id="4b8f",
+                                       product="ProxMark-3", serial="serial-1")
+            changed = SimpleNamespace(vendor_id="9ac4", product_id="4b8f",
+                                      product="ProxMark-3", serial="serial-2")
+            for identities, generations in (
+                ([identity, identity, changed], ["usb:1"] * 3),
+                ([identity] * 3, ["usb:1", "usb:1", "usb:2"]),
+            ):
+                with self.subTest(serial=identities[-1].serial, generation=generations[-1]):
+                    calls = []
+
+                    def run(argv, **kwargs):
+                        calls.append(tuple(argv))
+                        return subprocess.CompletedProcess(
+                            argv, 1, "", "Capabilities structure version (v7 != v13)"
+                            if len(calls) == 1 else "Temporary USB-CDC handoff failure")
+
+                    with mock.patch.object(flash, "probe_usb_identity", side_effect=identities), \
+                         mock.patch.object(flash, "usb_enumeration_generation", side_effect=generations), \
+                         mock.patch.object(flash.time, "sleep") as delay:
+                        with self.assertRaisesRegex(flash.FlashError, "USB identity changed"):
+                            flash.probe_device(bundle.client, "/dev/ttyACM0",
+                                               legacy_rdv4_bundle=bundle, runner=run)
+                    self.assertEqual(len(calls), 2)
+                    delay.assert_not_called()
+
+    def test_v7_retry_stops_after_second_read_only_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            bundle = add_legacy_probe(updater.extract_bundle(make_bundle(folder), folder / "extracted").path)
+            identity = SimpleNamespace(vendor_id="9ac4", product_id="4b8f",
+                                       product="ProxMark-3", serial="serial-1")
+            calls = []
+
+            def run(argv, **kwargs):
+                calls.append(tuple(argv))
+                return subprocess.CompletedProcess(
+                    argv, 1, "", "Capabilities structure version (v7 != v13)"
+                    if len(calls) == 1 else "Temporary USB-CDC handoff failure")
+
+            with mock.patch.object(flash, "probe_usb_identity", return_value=identity), \
+                 mock.patch.object(flash, "usb_enumeration_generation", return_value="usb:1"), \
+                 mock.patch.object(flash.time, "sleep") as delay:
+                with self.assertRaisesRegex(flash.FlashError,
+                                            "could not complete hw version"):
+                    flash.probe_device(bundle.client, "/dev/ttyACM0",
+                                       legacy_rdv4_bundle=bundle, runner=run)
+            self.assertEqual([call[-1] for call in calls],
+                             ["hw version", "hw version", "hw version"])
+            delay.assert_called_once_with(1.0)
+
     def test_live_usb_probe_rejects_reenumeration_or_serial_swap(self):
         with tempfile.TemporaryDirectory() as temp:
             client = Path(temp) / "proxmark3"
