@@ -95,6 +95,16 @@ class AppApduTests(unittest.TestCase):
         self.assertEqual(self.app.screen, "apdu_result")
         self.assertEqual(self.app.terminal.send_line.call_count, 2)
 
+    def test_long_prior_output_still_releases_guard_at_fresh_prompt(self):
+        self.app._run_command("hw version")
+        self.app.terminal.poll.return_value = [TerminalEvent(
+            "output", "pm3 --> hw version\r\n[+] " + "x" * 9000 + "\r\npm3 -->")]
+        self.app.tick()
+        self.assertFalse(self.app._terminal_pending_command)
+        self.app._run_apdu("00A4040000")
+        self.assertEqual(self.app.screen, "apdu_result")
+        self.assertEqual(self.app.terminal.send_line.call_count, 2)
+
     def test_console_enter_invalidates_old_prompt_until_new_output(self):
         self.app._screen("console")
         self.app.handle(Key("ENTER"))

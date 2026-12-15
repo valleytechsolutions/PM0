@@ -215,6 +215,7 @@ class App:
         self._terminal_pending_command = False
         self._terminal_pending_output = ""
         self._terminal_pending_echo = ""
+        self._terminal_pending_echo_seen = False
         self.key_activity = KeyActivity()
         self.key_activity_tracking = False
         self.key_row = 0
@@ -345,6 +346,7 @@ class App:
         self._terminal_pending_command = False
         self._terminal_pending_output = ""
         self._terminal_pending_echo = ""
+        self._terminal_pending_echo_seen = False
         self.key_activity.reset()
         self.key_activity_tracking = False
         self.key_row = 0
@@ -462,6 +464,7 @@ class App:
                 self._terminal_pending_command = False
                 self._terminal_pending_output = ""
                 self._terminal_pending_echo = ""
+                self._terminal_pending_echo_seen = False
                 self.key_activity.reset()
                 self.key_activity_tracking = False
                 self.field_session = None
@@ -473,21 +476,25 @@ class App:
         self._terminal_pending_command = True
         self._terminal_pending_output = ""
         self._terminal_pending_echo = re.sub(r"\s+", "", command) if command else ""
+        self._terminal_pending_echo_seen = not bool(command)
 
     def _observe_terminal_prompt(self, chunk: str) -> None:
         if not self._terminal_pending_command:
             return
         clean = _TERMINAL_ANSI.sub("", chunk).replace("\r", "\n")
-        self._terminal_pending_output = (self._terminal_pending_output + clean)[-8192:]
+        accumulated = self._terminal_pending_output + clean
+        if (self._terminal_pending_echo and
+                self._terminal_pending_echo in re.sub(r"\s+", "", accumulated)):
+            self._terminal_pending_echo_seen = True
+        self._terminal_pending_output = accumulated[-8192:]
         text = self._terminal_pending_output
         prompt = _PROMPT_AT_END.search(text)
         before_prompt = text[:prompt.start()] if prompt is not None else ""
-        echo_seen = (not self._terminal_pending_echo or
-                     self._terminal_pending_echo in re.sub(r"\s+", "", before_prompt))
-        if prompt is not None and before_prompt.strip() and echo_seen:
+        if prompt is not None and before_prompt.strip() and self._terminal_pending_echo_seen:
             self._terminal_pending_command = False
             self._terminal_pending_output = ""
             self._terminal_pending_echo = ""
+            self._terminal_pending_echo_seen = False
 
     def _terminal_at_prompt(self) -> bool:
         """Only send an explorer APDU when an existing client is idle."""
@@ -1017,6 +1024,7 @@ class App:
                     self._terminal_pending_command = False
                     self._terminal_pending_output = ""
                     self._terminal_pending_echo = ""
+                    self._terminal_pending_echo_seen = False
                     self.tag_notebook.flush()
                     if self.field_session is not None:
                         self.field_session.mark_unknown()
@@ -1888,6 +1896,7 @@ class App:
                 self._terminal_pending_command = False
                 self._terminal_pending_output = ""
                 self._terminal_pending_echo = ""
+                self._terminal_pending_echo_seen = False
                 raise
         elif key in {"LEFT", "RIGHT"}:
             sequence = {"RIGHT": "C", "LEFT": "D"}[key.name]
