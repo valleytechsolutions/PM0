@@ -226,6 +226,33 @@ class FlashTests(unittest.TestCase):
             self.assertTrue(all(step.argv[0] == str(bundle.client) for step in plan.steps))
             self.assertIn("older v7 firmware", " ".join(plan.instructions))
 
+    def test_live_usb_probe_rejects_reenumeration_or_serial_swap(self):
+        with tempfile.TemporaryDirectory() as temp:
+            client = Path(temp) / "proxmark3"
+            client.write_bytes(b"fixture")
+            first = SimpleNamespace(vendor_id="9ac4", product_id="4b8f",
+                                    product="PM5", serial="serial-1")
+            second = SimpleNamespace(vendor_id="9ac4", product_id="4b8f",
+                                     product="PM5", serial="serial-2")
+
+            def read_version(argv, **kwargs):
+                return subprocess.CompletedProcess(argv, 0, "Firmware.................. PM5", "")
+
+            missing = SimpleNamespace(vendor_id="9ac4", product_id="4b8f",
+                                      product="PM5", serial=None)
+            for later_usb, later_generation in ((first, "usb:2"), (second, "usb:1"),
+                                                (missing, "usb:1"), (first, None)):
+                with self.subTest(serial=later_usb.serial, generation=later_generation), \
+                     mock.patch.object(flash, "probe_usb_identity", side_effect=(first, later_usb)), \
+                     mock.patch.object(flash, "usb_enumeration_generation",
+                                       side_effect=("usb:1", later_generation)):
+                    with self.assertRaisesRegex(flash.FlashError, "USB identity changed"):
+                        flash.probe_device(client, "/dev/ttyACM0", runner=read_version)
+            with mock.patch.object(flash, "probe_usb_identity", side_effect=(missing, first)), \
+                 mock.patch.object(flash, "usb_enumeration_generation", side_effect=(None, "usb:1")):
+                with self.assertRaisesRegex(flash.FlashError, "USB identity changed"):
+                    flash.probe_device(client, "/dev/ttyACM0", runner=read_version)
+
     def test_read_only_capacity_probe_requires_bootrom_flags_and_512k_cidr(self):
         with tempfile.TemporaryDirectory() as temp:
             client = Path(temp) / "proxmark3"

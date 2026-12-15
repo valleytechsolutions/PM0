@@ -321,9 +321,27 @@ class UpdaterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
             archive = make_bundle(folder)
-            Path(str(archive) + ".sha256").write_text("0" * 64, encoding="ascii")
+            Path(str(archive) + ".sha256").write_text(
+                "0" * 64 + f"  {archive.name}\n", encoding="ascii")
             with self.assertRaisesRegex(updater.BundleError, "SHA-256 mismatch"):
                 updater.update(folder / "user", bundle_path=archive)
+
+    def test_local_update_rejects_unbound_or_malformed_sidecar(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            archive = make_bundle(folder)
+            sidecar = Path(str(archive) + ".sha256")
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            for body in ("", digest, digest + "  different.tar.gz\n",
+                         digest + f"  {archive.name}\n" + digest + f"  {archive.name}\n",
+                         "x" * 257):
+                with self.subTest(body=body[:20]):
+                    sidecar.write_text(body, encoding="ascii")
+                    with self.assertRaises(updater.BundleError):
+                        updater.update(folder / "user", bundle_path=archive)
+                    self.assertFalse((folder / "user" / "versions").exists())
+            sidecar.write_text(digest + f" *{archive.name}\n", encoding="ascii")
+            self.assertEqual(updater._read_sha256_sidecar(sidecar, archive.name), digest)
 
     def test_new_pm0_build_stages_immutable_candidate_at_same_upstream_sha(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -385,6 +403,27 @@ class UpdaterTests(unittest.TestCase):
             self.assertEqual(updater.update(Path("/unused")), SHA)
         remote.assert_called_once_with(ref, Path("/unused"))
         stage.assert_called_once_with(Path("/new.tar.gz"), Path("/unused"), expected_sha=SHA)
+
+    def test_online_bundle_rejects_sidecar_for_other_archive_before_download(self):
+        ref = updater.releases.SourceRef("master", SHA, "master", "Development master")
+        name = f"pm0-bundle-{SHA}-arm64.tar.gz"
+        release = {"assets": [
+            {"name": name, "browser_download_url": "https://example.test/archive"},
+            {"name": name + ".sha256", "browser_download_url": "https://example.test/digest"},
+        ]}
+
+        def download(url, destination, *, max_bytes):
+            if url != "https://example.test/digest":
+                raise AssertionError("Archive download started before validating its sidecar")
+            destination.write_text("a" * 64 + "  other.tar.gz\n", encoding="ascii")
+
+        with tempfile.TemporaryDirectory() as temp, \
+             mock.patch.object(updater, "_api_json", return_value=release), \
+             mock.patch.object(updater, "_download", side_effect=download) as fetched:
+            with self.assertRaisesRegex(updater.BundleError, "must name the selected archive"):
+                updater._remote_bundle(ref, Path(temp))
+            fetched.assert_called_once()
+            self.assertFalse((Path(temp) / "downloads" / name).exists())
 
     @unittest.skipIf(os.name != "posix", "atomic symlink replacement is POSIX-specific")
     def test_activation_of_legacy_rdv4_uses_verified_candidate_probe(self):

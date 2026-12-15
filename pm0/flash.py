@@ -385,6 +385,17 @@ def requires_same_device_confirmation(previous_generation: str | None,
     return False
 
 
+def _require_stable_usb_probe(before, before_generation: str | None,
+                              after, after_generation: str | None) -> None:
+    """Do not attach a live response to descriptors from a new USB device."""
+    for field in ("vendor_id", "product_id", "serial"):
+        old, new = getattr(before, field, None), getattr(after, field, None)
+        if old != new:
+            raise FlashError("USB identity changed during live device probe")
+    if before_generation != after_generation:
+        raise FlashError("USB identity changed during live device probe")
+
+
 def probe_device(client: Path, port: str, *, timeout: float = 20.0,
                  legacy_rdv4_bundle: BundleInfo | None = None,
                  runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> DeviceEvidence:
@@ -397,12 +408,19 @@ def probe_device(client: Path, port: str, *, timeout: float = 20.0,
     if not client.is_file():
         raise FlashError(f"Proxmark client is missing: {client}")
     port = validate_endpoint(port)
+    usb_port = _transport(port) == "usb"
+    before_usb = probe_usb_identity(port) if usb_port else None
+    before_generation = usb_enumeration_generation(port) if usb_port else None
     try:
         result = runner([str(client), "--port", port, "--command", "hw version"],
                         cwd=client.parent.parent, capture_output=True, text=True,
                         timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise FlashError(f"Live device probe failed: {exc}") from exc
+    first_usb = probe_usb_identity(port) if usb_port else None
+    first_generation = usb_enumeration_generation(port) if usb_port else None
+    if usb_port:
+        _require_stable_usb_probe(before_usb, before_generation, first_usb, first_generation)
     probe_kind = "current"
     binary_sha256 = None
     original_usb = None
@@ -428,8 +446,8 @@ def probe_device(client: Path, port: str, *, timeout: float = 20.0,
         legacy = verified.legacy_rdv4_probe.resolve()
         if _transport(port) != "usb":
             raise FlashError("Legacy RDV4 migration requires a direct USB endpoint")
-        original_usb = probe_usb_identity(port)
-        original_generation = usb_enumeration_generation(port)
+        original_usb = first_usb
+        original_generation = first_generation
         try:
             result = runner([str(legacy), "--port", port, "--command", "hw version"],
                             cwd=legacy.parent, capture_output=True, text=True,
@@ -444,11 +462,14 @@ def probe_device(client: Path, port: str, *, timeout: float = 20.0,
                 digest.update(block)
             binary_sha256 = digest.hexdigest()
         probe_kind = "legacy_rdv4_v7"
-    usb = probe_usb_identity(port) if _transport(port) == "usb" else None
+    usb = probe_usb_identity(port) if legacy is not None else first_usb
+    generation = usb_enumeration_generation(port) if legacy is not None else first_generation
+    if legacy is not None:
+        _require_stable_usb_probe(original_usb, original_generation, usb, generation)
     evidence = parse_version_output(result.stdout + "\n" + result.stderr, port,
                                     usb_product=usb.product if usb else None,
                                     usb_serial=usb.serial if usb else None,
-                                    usb_generation=usb_enumeration_generation(port) if usb else None)
+                                    usb_generation=generation)
     if probe_kind != "current" and evidence.model != "rdv4":
         raise FlashError("Legacy v7 client did not identify RDV4 hardware; flashing remains blocked")
     signature_output = None
@@ -465,9 +486,7 @@ def probe_device(client: Path, port: str, *, timeout: float = 20.0,
             raise FlashError("Legacy RDV4 external-flash signature could not be verified; flashing remains blocked")
         newer_usb = probe_usb_identity(port)
         newer_generation = usb_enumeration_generation(port)
-        if (original_usb.serial and newer_usb.serial and original_usb.serial != newer_usb.serial
-                or original_generation and newer_generation and original_generation != newer_generation):
-            raise FlashError("USB identity changed during legacy RDV4 read-only checks")
+        _require_stable_usb_probe(usb, generation, newer_usb, newer_generation)
         evidence = replace(evidence, usb_product=newer_usb.product,
                            usb_serial=newer_usb.serial, usb_generation=newer_generation)
     return replace(evidence, probe_kind=probe_kind, probe_binary_sha256=binary_sha256,

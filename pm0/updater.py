@@ -68,8 +68,10 @@ PROFILES = {
 }
 MAX_BUNDLE_BYTES = 1024 * 1024 * 1024
 MAX_FILES = 50000
+MAX_SIDECAR_BYTES = 256
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_SHA256_SIDECAR = re.compile(r"([0-9a-fA-F]{64}) [ *]([^\r\n]+)")
 
 
 class BundleError(RuntimeError):
@@ -305,6 +307,22 @@ def _hash_file(path: Path) -> str:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def _read_sha256_sidecar(path: Path, archive_name: str) -> str:
+    """Bind a bounded sha256sum sidecar to the exact archive it accompanies."""
+    with Path(path).open("rb") as stream:
+        raw = stream.read(MAX_SIDECAR_BYTES + 1)
+    if len(raw) > MAX_SIDECAR_BYTES:
+        raise BundleError("PM0 bundle SHA-256 sidecar is too large")
+    try:
+        lines = raw.decode("ascii").splitlines()
+    except UnicodeError as exc:
+        raise BundleError("PM0 bundle SHA-256 sidecar is not ASCII") from exc
+    match = _SHA256_SIDECAR.fullmatch(lines[0]) if len(lines) == 1 else None
+    if match is None or match.group(2) != archive_name:
+        raise BundleError("PM0 bundle SHA-256 sidecar must name the selected archive")
+    return _valid_digest(match.group(1))
 
 
 def _verify_bwm_sidecar(root: Path) -> None:
@@ -599,9 +617,8 @@ def _remote_bundle(ref: releases.SourceRef, root: Path) -> Path:
     downloads.mkdir(parents=True, exist_ok=True)
     digest_file = downloads / (name + ".sha256")
     archive = downloads / name
-    _download(digest_url, digest_file, max_bytes=256)
-    first = digest_file.read_text(encoding="ascii", errors="strict").split()[0]
-    digest = _valid_digest(first)
+    _download(digest_url, digest_file, max_bytes=MAX_SIDECAR_BYTES)
+    digest = _read_sha256_sidecar(digest_file, name)
     temp = downloads / f".{name}.{uuid4().hex}"
     try:
         _download(archive_url, temp, max_bytes=MAX_BUNDLE_BYTES)
@@ -625,7 +642,7 @@ def update(root: Path | None = None, channel: str = "master", bundle_path: Path 
         sidecar = Path(str(archive) + ".sha256")
         if not sidecar.is_file():
             raise BundleError(f"Local bundle is missing its SHA-256 sidecar: {sidecar}")
-        digest = _valid_digest(sidecar.read_text(encoding="ascii").split()[0])
+        digest = _read_sha256_sidecar(sidecar, archive.name)
         if _hash_file(archive) != digest:
             raise BundleError("Local PM0 bundle SHA-256 mismatch")
         return stage_bundle(archive, root).sha

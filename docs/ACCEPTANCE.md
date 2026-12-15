@@ -15,8 +15,8 @@ verified. Do not publish an AppStore package on host evidence alone.
 - [ ] On the stock Cardputer Zero, record `cat /etc/os-release`,
   `dpkg --print-architecture`, `python3 --version`, and `df -h /`.
   Copy the package and its `.sha256` file to the device and run
-  `sha256sum -c pm0_0.1.16_arm64.deb.sha256` before installation.
-  Run `sudo apt install --simulate --no-remove ./pm0_0.1.16_arm64.deb`; confirm that its
+  `sha256sum -c pm0_0.1.17_arm64.deb.sha256` before installation.
+  Run `sudo apt install --simulate --no-remove ./pm0_0.1.17_arm64.deb`; confirm that its
   dependencies resolve and that no unrelated packages would be removed. Save
   the output. CI simulates installation on Debian Trixie ARM64, which does not
   prove resolution on the device's exact stock image.
@@ -226,7 +226,9 @@ verified. Do not publish an AppStore package on host evidence alone.
   start the optional upstream BLE bridge. Confirm its TCP listener binds only
   `127.0.0.1`, `hw version` and a non-writing command work through the bridge,
   guided flashing refuses that endpoint, and pressing B or leaving PM0 closes
-  the listener and the BLE connection. Repeat after a forced BLE disconnect.
+  the listener and the BLE connection. Repeat after a forced BLE disconnect
+  and a simulated bridge BLE write error; neither may leave a selectable live
+  bridge connection.
 - [ ] Enable BWM BLE pairing over a working USB connection with a recorded
   six-digit passkey. In PM0 Connections, select the BWM `ble:` endpoint, press
   **P**, enter that passkey, and confirm the bonded BLE connection can run
@@ -239,6 +241,8 @@ verified. Do not publish an AppStore package on host evidence alone.
 - [ ] Exercise non-writing failure paths: select a mismatched firmware profile,
   an inaccessible port, and a deliberately altered staged test copy of a bundle.
   Confirm each stops before a write and leaves the current client selected.
+  In a simulated read-only `hw version` probe, change or remove the USB serial
+  or enumeration between the before/after samples; PM0 must reject the plan.
   With a simulated flasher, confirm Enter cannot answer a later prompt before
   that prompt appears, and Ctrl+C on the flash screen cannot kill a running
   image write. Prove that an unexpected PM0 UI exit does not terminate an active
@@ -265,7 +269,7 @@ verified. Do not publish an AppStore package on host evidence alone.
 - [ ] With Cardputer networking unavailable, copy a locally supplied ARM64
   bundle and adjacent `.sha256` file into `~/Documents/PM0/updates/` or
   `~/Downloads` and stage it through **Updates → Import local bundle**. Repeat
-  with a missing or altered sidecar and confirm staging stops without an
+  with a missing, altered, or differently named sidecar and confirm staging stops without an
   online lookup or active-client change. Stage a published bundle separately.
   Confirm archive and
   manifest hashes, client/catalog/firmware provenance, and all three firmware
