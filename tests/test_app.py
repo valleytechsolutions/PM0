@@ -310,6 +310,10 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.app.screen, "console")
         self.assertIn("A0A1A2A3A4A5", "\n".join(self.app.terminal_screen.all_lines()))
         self.app.terminal.close.assert_not_called()
+        self.app.terminal.poll.return_value = [TerminalEvent(
+            "output", "[+] 003 | 013 | 010203040506 | D | ------------ | 0\r\n")]
+        self.app.tick()
+        self.assertEqual(len(self.app.key_activity.snapshot().keys), 3)
 
     def test_key_view_shows_full_plus_key_and_only_measured_phase_progress(self):
         self.app.key_activity.reset("hf mfp chk -s 0 -e 6")

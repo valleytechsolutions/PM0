@@ -15,8 +15,8 @@ verified. Do not publish an AppStore package on host evidence alone.
 - [ ] On the stock Cardputer Zero, record `cat /etc/os-release`,
   `dpkg --print-architecture`, `python3 --version`, and `df -h /`.
   Copy the package and its `.sha256` file to the device and run
-  `sha256sum -c pm0_0.1.14_arm64.deb.sha256` before installation.
-  Run `sudo apt install --simulate --no-remove ./pm0_0.1.14_arm64.deb`; confirm that its
+  `sha256sum -c pm0_0.1.15_arm64.deb.sha256` before installation.
+  Run `sudo apt install --simulate --no-remove ./pm0_0.1.15_arm64.deb`; confirm that its
   dependencies resolve and that no unrelated packages would be removed. Save
   the output. CI simulates installation on Debian Trixie ARM64, which does not
   prove resolution on the device's exact stock image.
@@ -49,21 +49,44 @@ verified. Do not publish an AppStore package on host evidence alone.
   measured progress. Page through more than two reported keys, then press Esc
   once to inspect raw output and answer any upstream prompt. Compare every
   displayed value with that raw output; check all five themes for legibility.
-- [ ] Browse every Field workflows guide, including the last page, on the
-  Cardputer keyboard. Confirm each guide shows the exact command from the
-  installed upstream catalog, an absent command is blocked, and the selected
-  USB or Bluetooth connection is used. With owned test tags, check LF search,
-  continuous EM410x/HID reading, HF/LF capture and trace review, iCLASS
-  reader/dump, and Classic key recovery against raw console output. Save a
-  raw capture and inspect its actual file rather than inferring success from
-  a screen label.
-- [ ] Before any LF tag write or reader test, confirm a missing or malformed
-  ID is rejected and Esc cancels without sending a command. On a sacrificial
-  writable tag and isolated test reader, exercise the explicit confirmation,
-  compare the written tag's readback with the intended value, and stop each
-  emulation or reader test. Record any upstream option or output differences
-  for the pinned client revision. Do not count a successful command exit as
-  proof that a clone matches the intended ID.
+- [ ] Browse all six Field workflows categories, including the last page of
+  each, on the Cardputer keyboard. Confirm each guide shows the exact command
+  from the installed upstream catalog, an absent command is blocked, and the
+  selected USB or Bluetooth connection is used. With owned test tags, check
+  LF search, continuous EM410x/HID and ISO14443-A reading, HF/LF capture,
+  `trace save`, `data save`, and trace review, iCLASS reader/dump, Classic key
+  recovery and key check, Classic/Ultralight reads and dumps, all three NDEF
+  read paths, and APDU/EMV reads against raw console output. Check the saved
+  binary trace, LF samples, or card dump separately from the field session
+  text; a text save alone does not establish a device capture.
+- [ ] With no Proxmark selected, use the guides for `trace list`, `data save`,
+  and `trace save -1 -f NAME`; confirm other device-dependent guides stay
+  blocked. Switch to an older verified client bundle and confirm a guide
+  missing from that bundle's catalog is blocked before sending a command.
+- [ ] Confirm the field activity screen displays only labelled facts present
+  in the raw output, that Ctrl+C interrupts a continuous operation, and that
+  S saves a private, bounded session file only when requested. Check that
+  notebook entries are built only from explicit EM410x, HID, Indala, or
+  ISO14443-A reader/info output; deduplicate repeat reads; show source
+  evidence; warn at the 500-record limit; and persist IDs only after S in the
+  notebook. Field S must save terminal text without saving notebook IDs.
+  Restart PM0 and verify the saved entries reload. Check malformed,
+  ambiguous, and missing decoder output does not create a tag record.
+- [ ] Before any LF or HF tag write or active reader test, confirm missing or
+  malformed input is rejected and Esc cancels without sending a command. On
+  a sacrificial writable tag and isolated test reader, exercise the explicit
+  confirmation. Prefill an LF clone and emulation from a notebook record;
+  after cloning, remove the original and run a separate readback with only
+  the candidate tag present. Confirm that readback closes the earlier client
+  session, starts a fresh one, and stays unverified until the new client prompt
+  follows its read output. Check matched, mismatched, and unverified states
+  against explicit same-protocol upstream output. For saved HF UIDs, verify
+  a separate `hf 14a reader` compares only the UID and offers no clone action.
+  Stop each emulation or
+  reader test. Separately verify Classic/Ultralight block, NDEF, format, and
+  restore writes on compatible test cards. Record any upstream option or output
+  differences for the pinned client revision. Do not count a successful
+  command exit as proof that a clone matches the intended ID.
 - [ ] With the pinned master bundle, a selected Proxmark, and a working
   Cardputer audio output, run `script run theremin.py`. Confirm live HF tuning
   changes the sound through the selected USB or wireless connection, then stop

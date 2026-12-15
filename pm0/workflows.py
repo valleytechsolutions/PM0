@@ -21,10 +21,16 @@ class Workflow:
     description: str
     impact: str  # read | capture | write | simulate | test
     input_hint: str
+    category: str = "Advanced"
 
     @property
     def requires_confirmation(self) -> bool:
         return self.impact in {"write", "simulate", "test"}
+
+
+WORKFLOW_CATEGORIES: tuple[str, ...] = (
+    "Identify", "Read and save", "Capture", "Write", "Emulate", "Advanced",
+)
 
 
 # Command paths and examples are checked against the RRG client help. The
@@ -32,51 +38,151 @@ class Workflow:
 WORKFLOWS: tuple[Workflow, ...] = (
     Workflow("lf_search", "Identify LF tag", "lf search", "lf search",
              "Search for a low-frequency tag and show the upstream decoder result.",
-             "read", "Place one tag on the LF antenna."),
+             "read", "Place one tag on the LF antenna.", "Identify"),
     Workflow("lf_em_watch", "Watch EM410x tags", "lf em 410x reader", "lf em 410x reader -@",
              "Continuously read EM410x tags until interrupted in the console.",
-             "read", "Use Ctrl+C to stop the continuous reader."),
+             "read", "Use Ctrl+C to stop the continuous reader.", "Identify"),
     Workflow("lf_hid_watch", "Watch HID tags", "lf hid watch", "lf hid watch",
              "Continuously read compatible HID tags until interrupted.",
-             "read", "Use Ctrl+C to stop the continuous reader."),
+             "read", "Use Ctrl+C to stop the continuous reader.", "Identify"),
+    Workflow("hf_search", "Identify HF tag", "hf search", "hf search",
+             "Search for a high-frequency tag with the upstream decoders.",
+             "read", "Place one tag on the HF antenna.", "Identify"),
+    Workflow("hf_14a_info", "Inspect ISO14443-A", "hf 14a info", "hf 14a info",
+             "Show ISO14443-A card information without changing the card.",
+             "read", "Place one card on the HF antenna.", "Identify"),
+    Workflow("hf_14a_reader", "Watch ISO14443-A tags", "hf 14a reader", "hf 14a reader -@",
+             "Continuously identify ISO14443-A cards until interrupted.",
+             "read", "Use Ctrl+C to stop the continuous reader.", "Identify"),
+    Workflow("mf_info", "Inspect Classic card", "hf mf info", "hf mf info",
+             "Show MIFARE Classic card details and upstream magic-card checks.",
+             "read", "Place one Classic card on the HF antenna.", "Identify"),
     Workflow("hf_sniff", "Capture HF traffic", "hf 14a sniff", "hf 14a sniff",
              "Capture ISO14443-A traffic between a card and reader.",
-             "capture", "Use hf 14a list to inspect the resulting trace."),
+             "capture", "Use trace list -t 14a to inspect the resulting trace.", "Capture"),
     Workflow("hf_trace", "Review HF trace", "trace list", "trace list -t 14a -c",
              "Show the captured HF trace using the upstream decoder.",
-             "read", "Run an HF capture first; -t 14a decodes ISO14443-A."),
+             "read", "Run an HF capture first; -t 14a decodes ISO14443-A.", "Capture"),
     Workflow("lf_sniff", "Capture LF signal", "lf sniff", "lf sniff",
              "Capture a low-frequency signal into the Proxmark sample buffer.",
-             "capture", "Configure LF trigger and samples in the command editor if needed."),
+             "capture", "Configure LF trigger and samples in the command editor if needed.", "Capture"),
+    Workflow("trace_save", "Save trace buffer", "trace save", "trace save -f ",
+             "Download the Proxmark trace to a binary file for later analysis.",
+             "capture", "Enter a filename after -f; add -1 to use the trace buffer.", "Capture"),
+    Workflow("data_save", "Save LF samples", "data save", "data save -f ",
+             "Save the low-frequency graph buffer after an LF capture.",
+             "capture", "Enter a filename after -f; add --wave for a WAV file.", "Capture"),
     Workflow("iclass_reader", "Identify iCLASS", "hf iclass reader", "hf iclass reader",
              "Read iCLASS or PicoPass identity and card details.",
-             "read", "Place one card on the HF antenna."),
+             "read", "Place one card on the HF antenna.", "Identify"),
     Workflow("iclass_dump", "Dump iCLASS", "hf iclass dump", "hf iclass dump",
              "Ask the upstream client to read card memory with available credentials.",
-             "read", "Add -k or --ki if the card needs a debit key; inspect upstream output for the saved file."),
+             "read", "Add -k or --ki if the card needs a debit key; inspect upstream output for the saved file.", "Read and save"),
     Workflow("classic_autopwn", "Classic key recovery", "hf mf autopwn", "hf mf autopwn",
              "Run upstream MIFARE Classic key recovery with PM0's key activity view.",
-             "read", "Keep the card on the HF antenna during recovery."),
+             "read", "Keep the card on the HF antenna during recovery.", "Read and save"),
+    Workflow("mf_rdbl", "Read Classic block", "hf mf rdbl", "hf mf rdbl --blk ",
+             "Read one MIFARE Classic block with the upstream client.",
+             "read", "Enter a decimal block after --blk; add -k if authentication needs a key.", "Read and save"),
+    Workflow("mf_dump", "Dump Classic card", "hf mf dump", "hf mf dump",
+             "Save a MIFARE Classic memory dump with available keys.",
+             "read", "Select --mini, --1k, --2k, or --4k if needed; add -f for a filename.", "Read and save"),
+    Workflow("mf_ndefread", "Read Classic NDEF", "hf mf ndefread", "hf mf ndefread",
+             "Read NDEF data from a MIFARE Classic card.",
+             "read", "Place a Classic NDEF card on the HF antenna.", "Read and save"),
+    Workflow("mf_fchk", "Check Classic keys", "hf mf fchk", "hf mf fchk --1k",
+             "Check default or supplied MIFARE Classic keys using the upstream client.",
+             "read", "Add -f for a dictionary or -k for a specific 12-digit hex key.", "Read and save"),
+    Workflow("mfu_info", "Inspect Ultralight", "hf mfu info", "hf mfu info",
+             "Show Ultralight or NTAG details using the upstream client.",
+             "read", "Place one Ultralight or NTAG card on the HF antenna.", "Identify"),
+    Workflow("mfu_rdbl", "Read Ultralight page", "hf mfu rdbl", "hf mfu rdbl -b ",
+             "Read one Ultralight or NTAG page.",
+             "read", "Enter the decimal page number after -b.", "Read and save"),
+    Workflow("mfu_dump", "Dump Ultralight tag", "hf mfu dump", "hf mfu dump",
+             "Save Ultralight or NTAG memory with the upstream client.",
+             "read", "Add -f for a filename; add -k if authentication is needed.", "Read and save"),
+    Workflow("mfu_ndefread", "Read Ultralight NDEF", "hf mfu ndefread", "hf mfu ndefread",
+             "Read NDEF records from an Ultralight or NTAG card.",
+             "read", "Place one NDEF card on the HF antenna.", "Read and save"),
+    Workflow("hf_14a_ndefread", "Read ISO14443-A NDEF", "hf 14a ndefread", "hf 14a ndefread",
+             "Read NDEF through the upstream ISO14443-A dispatcher.",
+             "read", "Add -f to save raw NDEF data to a file.", "Read and save"),
     Workflow("em_clone", "Write EM410x copy", "lf em 410x clone", "lf em 410x clone --id ",
              "Encode an EM410x ID onto a supported writable tag.",
-             "write", "Enter the 10-digit hex ID after --id; place a writable tag on LF."),
+             "write", "Enter the 10-digit hex ID after --id; place a writable tag on LF.", "Write"),
     Workflow("hid_clone", "Write HID copy", "lf hid clone", "lf hid clone -r ",
              "Encode a HID value onto a supported writable tag.",
-             "write", "Enter raw hex after -r, or use -w with --fc and --cn."),
+             "write", "Enter raw hex after -r, or use -w with --fc and --cn.", "Write"),
     Workflow("indala_clone", "Write Indala copy", "lf indala clone", "lf indala clone -r ",
              "Encode an Indala value onto a supported writable tag.",
-             "write", "Enter raw hex after -r, or use --fc with --cn."),
+             "write", "Enter raw hex after -r, or use --fc with --cn.", "Write"),
+    Workflow("mf_wrbl", "Write Classic block", "hf mf wrbl", "hf mf wrbl --blk ",
+             "Write 16 bytes to one MIFARE Classic block.",
+             "write", "Enter --blk N and -d followed by exactly 32 hex digits.", "Write"),
+    Workflow("mf_restore", "Restore Classic dump", "hf mf restore", "hf mf restore -f ",
+             "Write a saved MIFARE Classic dump to a compatible target.",
+             "write", "Enter the dump filename after -f and confirm the target card type.", "Write"),
+    Workflow("mf_ndefwrite", "Write Classic NDEF", "hf mf ndefwrite", "hf mf ndefwrite -d ",
+             "Write raw NDEF bytes or a raw NDEF file to a Classic card.",
+             "write", "Enter raw hex after -d or a filename after -f.", "Write"),
+    Workflow("mfu_wrbl", "Write Ultralight page", "hf mfu wrbl", "hf mfu wrbl -b ",
+             "Write a page to an Ultralight or NTAG card.",
+             "write", "Enter -b PAGE -d HEX; data is 4 bytes or a 16-byte compatibility write.", "Write"),
+    Workflow("mfu_restore", "Restore Ultralight dump", "hf mfu restore", "hf mfu restore -f ",
+             "Write a saved Ultralight or NTAG dump to a compatible target.",
+             "write", "Enter the dump filename after -f and confirm the target card.", "Write"),
+    Workflow("mfu_ndefwrite", "Write Ultralight NDEF", "hf mfu ndefwrite", "hf mfu ndefwrite --text ",
+             "Write text, URI, or raw NDEF data to an Ultralight or NTAG card.",
+             "write", "Enter --text, --uri, --aar, -d raw hex, or -f filename.", "Write"),
+    Workflow("hf_14a_ndefwrite", "Write ISO14443-A NDEF", "hf 14a ndefwrite", "hf 14a ndefwrite -d ",
+             "Write NDEF through the upstream ISO14443-A dispatcher.",
+             "write", "Enter even-length raw NDEF hex after -d or a filename after -f.", "Write"),
+    Workflow("hf_14a_ndefformat", "Format ISO14443-A NDEF", "hf 14a ndefformat", "hf 14a ndefformat",
+             "Format a supported ISO14443-A card for NDEF using the upstream client.",
+             "write", "Confirm the writable target card; formatting changes its contents.", "Write"),
     Workflow("hid_brute", "HID brute-force", "lf hid brute",
              "lf hid brute -w H10301 --field cn --fc ",
              "Iterate HID card values against an authorized reader using the upstream command.",
-             "test", "Enter a decimal facility code, then review the full command."),
+             "test", "Enter a decimal facility code, then review the full command.", "Advanced"),
+    Workflow("em_brute", "EM410x ID sequence", "lf em 410x brute", "lf em 410x brute -f ",
+             "Simulate EM410x IDs from an explicit file using the upstream command.",
+             "test", "Enter a filename after -f and review the IDs before starting.", "Advanced"),
     Workflow("em_sim", "Emulate EM410x", "lf em 410x sim", "lf em 410x sim --id ",
              "Emulate one EM410x value until stopped.",
-             "simulate", "Enter the 10-digit hex ID after --id; use Ctrl+C to stop."),
+             "simulate", "Enter the 10-digit hex ID after --id; use Ctrl+C to stop.", "Emulate"),
     Workflow("hid_sim", "Emulate HID", "lf hid sim", "lf hid sim -r ",
              "Emulate one HID value until stopped.",
-             "simulate", "Enter raw hex after -r, or use -w with --fc and --cn."),
+             "simulate", "Enter raw hex after -r, or use -w with --fc and --cn.", "Emulate"),
+    Workflow("indala_sim", "Emulate Indala", "lf indala sim", "lf indala sim --raw ",
+             "Emulate one Indala credential until stopped.",
+             "simulate", "Enter raw hex after --raw, or use --heden, or --fc with --cn.", "Emulate"),
+    Workflow("hf_14a_sim", "Emulate ISO14443-A", "hf 14a sim", "hf 14a sim -t ",
+             "Emulate a selected ISO14443-A tag type until stopped.",
+             "simulate", "Enter a type from 1 to 15 after -t; add --uid if needed.", "Emulate"),
+    Workflow("hf_14a_apdu", "Exchange ISO14443-A APDU", "hf 14a apdu", "hf 14a apdu -d ",
+             "Send an explicit APDU to a selected ISO14443-A card.",
+             "test", "Enter even-length APDU hex after -d; inspect the complete upstream reply.", "Advanced"),
+    Workflow("emv_reader", "Read EMV card", "emv reader", "emv reader",
+             "Run the upstream EMV reader against a card on the HF antenna.",
+             "read", "Place one compatible card on the HF antenna.", "Advanced"),
+    Workflow("emv_search", "Inspect EMV applets", "emv search", "emv search -s -t",
+             "Select a compatible card and show detected EMV application data.",
+             "read", "Use -a to show APDU frames or -t for decoded TLV.", "Advanced"),
 )
+
+
+def workflows_by_category(category: str) -> tuple[Workflow, ...]:
+    """Return the guides in one ordered menu category."""
+    if category not in WORKFLOW_CATEGORIES:
+        raise ValueError(f"Unknown workflow category: {category}")
+    return tuple(workflow for workflow in WORKFLOWS if workflow.category == category)
+
+
+def grouped_workflows() -> tuple[tuple[str, tuple[Workflow, ...]], ...]:
+    """Return nonempty workflow groups in their small-screen menu order."""
+    return tuple((category, guides) for category in WORKFLOW_CATEGORIES
+                 if (guides := workflows_by_category(category)))
 
 
 def _option_value(tokens: list[str], *names: str) -> str | None:
@@ -93,6 +199,14 @@ def _option_value(tokens: list[str], *names: str) -> str | None:
     return None
 
 
+def _option_given(tokens: list[str], *names: str) -> bool:
+    return any(token == name or
+               (name.startswith("--") and token.startswith(name + "=")) or
+               (len(name) == 2 and name.startswith("-") and
+                token.startswith(name) and len(token) > 2)
+               for token in tokens for name in names)
+
+
 def _hex(value: str | None, *, length: int | None = None) -> bool:
     return bool(value and re.fullmatch(r"[0-9A-Fa-f]+", value) and
                 (length is None and len(value) % 2 == 0 or length is not None and len(value) == length))
@@ -100,6 +214,13 @@ def _hex(value: str | None, *, length: int | None = None) -> bool:
 
 def _decimal(value: str | None) -> bool:
     return bool(value and re.fullmatch(r"[0-9]+", value))
+
+
+def _indala_value(tokens: list[str]) -> bool:
+    return bool(_hex(_option_value(tokens, "-r", "--raw")) or
+                _decimal(_option_value(tokens, "--heden")) or
+                (_decimal(_option_value(tokens, "--fc")) and
+                 _decimal(_option_value(tokens, "--cn"))))
 
 
 def _hid_value(tokens: list[str]) -> bool:
@@ -145,11 +266,8 @@ def validate_workflow_command(workflow: Workflow, line: str) -> str:
     elif workflow.key in {"hid_clone", "hid_sim"}:
         if not _hid_value(args):
             raise ValueError("Enter even-length raw hex after -r, or -w FORMAT with decimal --fc and --cn.")
-    elif workflow.key == "indala_clone":
-        raw = _option_value(args, "-r", "--raw")
-        heden = _option_value(args, "--heden")
-        if not (_hex(raw) or _decimal(heden) or
-                (_decimal(_option_value(args, "--fc")) and _decimal(_option_value(args, "--cn")))):
+    elif workflow.key in {"indala_clone", "indala_sim"}:
+        if not _indala_value(args):
             raise ValueError("Enter even-length raw hex after -r, or --heden, or decimal --fc and --cn.")
     elif workflow.key == "hid_brute":
         wiegand = _option_value(args, "-w", "--wiegand")
@@ -159,4 +277,45 @@ def validate_workflow_command(workflow: Workflow, line: str) -> str:
         other = "--cn" if field == "fc" else "--fc"
         if not _decimal(_option_value(args, other)):
             raise ValueError(f"Enter a decimal {other} to keep the other HID value fixed.")
+    elif workflow.key in {"mf_rdbl", "mf_wrbl"}:
+        if not _decimal(_option_value(args, "--blk")):
+            raise ValueError("Enter a decimal block number after --blk.")
+        if workflow.key == "mf_wrbl" and not _hex(_option_value(args, "-d", "--data"), length=32):
+            raise ValueError("Enter exactly 32 hexadecimal digits after -d for the 16-byte block.")
+    elif workflow.key in {"mfu_rdbl", "mfu_wrbl"}:
+        if not _decimal(_option_value(args, "-b", "--block")):
+            raise ValueError("Enter a decimal page number after -b.")
+        if workflow.key == "mfu_wrbl" and not any(
+                _hex(_option_value(args, "-d", "--data"), length=length)
+                for length in (8, 32)):
+            raise ValueError("Enter 8 or 32 hexadecimal digits after -d for the Ultralight write.")
+    elif workflow.key in {"mf_restore", "mfu_restore", "trace_save", "data_save", "em_brute"}:
+        if not _option_value(args, "-f", "--file"):
+            raise ValueError("Enter a filename after -f.")
+    elif workflow.key in {"mf_ndefwrite", "hf_14a_ndefwrite"}:
+        data = _option_value(args, "-d")
+        filename = _option_value(args, "-f", "--file")
+        if _option_given(args, "-d") and not _hex(data):
+            raise ValueError("Enter even-length raw NDEF hex after -d.")
+        if not (_hex(data) or filename):
+            raise ValueError("Enter even-length raw NDEF hex after -d or a filename after -f.")
+    elif workflow.key == "mfu_ndefwrite":
+        data = _option_value(args, "-d", "--data")
+        content = any(_option_value(args, option) for option in
+                      ("--uri", "--text", "--aar", "-f", "--file"))
+        if _option_given(args, "-d") and not _hex(data):
+            raise ValueError("Enter even-length NDEF hex after -d.")
+        if not (content or _hex(data)):
+            raise ValueError("Enter --uri, --text, --aar, -f filename, or even-length NDEF hex after -d.")
+    elif workflow.key == "hf_14a_apdu":
+        if not _hex(_option_value(args, "-d", "--data")):
+            raise ValueError("Enter even-length APDU hex after -d.")
+    elif workflow.key == "hf_14a_sim":
+        tag_type = _option_value(args, "-t", "--type")
+        if not _decimal(tag_type) or not 1 <= int(tag_type) <= 15:
+            raise ValueError("Enter an ISO14443-A simulation type from 1 to 15 after -t.")
+        if _option_given(args, "-u", "--uid") and not any(
+                _hex(_option_value(args, "-u", "--uid"), length=length)
+                for length in (8, 14, 20)):
+            raise ValueError("Enter a 4-, 7-, or 10-byte UID after --uid.")
     return command

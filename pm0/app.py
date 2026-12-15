@@ -18,10 +18,14 @@ from . import __version__
 from .backend import Connection, discover_usb, find_client, probe_usb_identity, usb_access, validate_endpoint
 from .ble_bridge import BwmBridge
 from .connections import bluetooth_connection_choices, pair_blueshark, pair_bwm, scan_bluetooth
+from .field_session import FieldSession
 from .key_activity import KeyActivity, KeyActivitySnapshot
 from .keys import Key, navigation
+from .tag_records import (TagNotebook, TagRecord, clone_command, simulation_command,
+                          compare_readback, readback_command)
 from .theme import THEMES, Theme, load_theme, save_theme, settings_path
-from .workflows import WORKFLOWS, Workflow, validate_workflow_command
+from .workflows import (WORKFLOWS, WORKFLOW_CATEGORIES, Workflow,
+                        validate_workflow_command, workflows_by_category)
 
 
 WIDTH, HEIGHT = 320, 170
@@ -32,6 +36,7 @@ MENU = (
     "Console",
     "Key activity",
     "Field workflows",
+    "Tag notebook",
     "Quick actions",
     "Flash device",
     "Updates",
@@ -200,10 +205,32 @@ class App:
         self.terminal_screen = None
         self.console_scroll = 0
         self.key_activity = KeyActivity()
+        self.key_activity_tracking = False
         self.key_row = 0
         self.selected_workflow: Workflow | None = None
+        self.workflow_category = WORKFLOW_CATEGORIES[0]
+        self.workflow_category_index = 0
         self.workflow_index = 0
         self.pending_workflow_command: str | None = None
+        self.workflow_return_screen = "workflow_detail"
+        self.field_session: FieldSession | None = None
+        self.field_expected_tag: TagRecord | None = None
+        self.field_verification = "unverified"
+        self.tag_store_error = None
+        try:
+            self.tag_notebook = TagNotebook(self.workspace / "tags" / "records.json",
+                                            workspace_root=self.workspace)
+            self.tag_notebook.load()
+        except (OSError, ValueError) as exc:
+            self.tag_store_error = str(exc)
+            if not hasattr(self, "tag_notebook"):
+                self.tag_notebook = TagNotebook(None)
+        self.tag_index = 0
+        self.pending_tag_action: TagRecord | None = None
+        self.pending_verification_tag: TagRecord | None = None
+        self.last_clone_tag: TagRecord | None = None
+        self.tag_return_screen = "home"
+        self.verify_return_screen = "tag_detail"
         self.flash_plan = None
         self.pending_flash_choice = None
         self.flash_session = None
@@ -288,6 +315,9 @@ class App:
         threading.Thread(target=worker, daemon=True).start()
 
     def _close_terminal(self) -> None:
+        self.tag_notebook.flush()
+        if self.field_session is not None:
+            self.field_session.mark_unknown()
         if self.terminal is not None:
             self.terminal.close()
         self.terminal = None
@@ -295,6 +325,7 @@ class App:
         self.terminal_screen = None
         self.console_scroll = 0
         self.key_activity.reset()
+        self.key_activity_tracking = False
         self.key_row = 0
 
     def close(self) -> None:
@@ -385,15 +416,29 @@ class App:
             self._show_output("Connection failed", str(exc))
             return False
 
-    def _run_command(self, command: str) -> None:
+    def _run_command(self, command: str, *, workflow: Workflow | None = None,
+                     expected_tag: TagRecord | None = None) -> None:
         if self._ensure_terminal():
             try:
+                self.tag_notebook.begin_command(command)
                 self.key_activity.reset(command)
+                self.key_activity_tracking = self.key_activity.snapshot() is not None
                 self.key_row = 0
+                self.field_session = (FieldSession(
+                    workflow.key if workflow is not None else None,
+                    command, self.active.port if self.active else None,
+                    label=workflow.label if workflow is not None else "Key activity",
+                ) if workflow is not None or self.key_activity.snapshot() is not None else None)
+                self.field_expected_tag = expected_tag
+                self.field_verification = "unverified"
                 self.terminal.send_line(command)
-                self._screen("key_activity" if self.key_activity.snapshot() is not None else "console")
+                self._screen("key_activity" if self.key_activity.snapshot() is not None else
+                             "field_activity" if workflow is not None else "console")
             except Exception as exc:
                 self.key_activity.reset()
+                self.key_activity_tracking = False
+                self.field_session = None
+                self.field_expected_tag = None
                 self._show_output("Command failed", str(exc))
 
     def _open_catalog(self) -> None:
@@ -414,6 +459,37 @@ class App:
             return load_catalog(cached, source) if cached.is_file() else build_catalog(self.client, source)
 
         self._task("catalog", load)
+
+    def _guide_available(self, workflow: Workflow, *, back: str) -> bool:
+        """Check the exact selected client's bundled command catalog."""
+        if self.catalog is None:
+            if not self.client:
+                self._show_output("Client missing", "Install a verified upstream bundle before running a guide.",
+                                  back=back)
+                return False
+            source = Path(self.client).parent.parent
+            cached = source / "pm0-catalog.json"
+            try:
+                from .catalog import load_catalog
+
+                self.catalog = load_catalog(cached, source)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                self._show_output("Catalog unavailable",
+                                  f"Could not read the selected client's command catalog: {exc}. "
+                                  "Activate a verified PM0 bundle or use the raw console.", back=back)
+                return False
+        if self.catalog.get(workflow.command) is None:
+            self._show_output("Unavailable command",
+                              "The selected upstream client does not list this workflow command. "
+                              "Browse All commands for this version.", back=back)
+            return False
+        return True
+
+    @staticmethod
+    def _guide_works_offline(workflow: Workflow, command: str) -> bool:
+        if workflow.key in {"hf_trace", "data_save"}:
+            return True
+        return workflow.key == "trace_save" and "-1" in command.split()
 
     def _apply_catalog_query(self) -> None:
         if self.catalog is None:
@@ -840,7 +916,18 @@ class App:
                 changed = True
                 if event.kind == "output":
                     capture_error = self._capture_console_output(event.text) or capture_error
-                    self.key_activity.feed(event.text)
+                    if self.key_activity_tracking:
+                        self.key_activity.feed(event.text)
+                    if self.field_session is not None:
+                        self.field_session.feed(event.text)
+                        if self.tag_notebook.observe(self.field_session.command, event.text):
+                            changed = True
+                        if self.field_expected_tag is not None:
+                            self.field_verification = (
+                                compare_readback(self.field_expected_tag,
+                                                 self.field_session.snapshot().raw_text,
+                                                 read_command=self.field_session.command)
+                                if self.field_session.at_prompt else "unverified")
                     if self.terminal_screen is not None:
                         previous_scroll_count = self.terminal_screen.scroll_count
                         self.terminal_screen.feed(event.text)
@@ -849,6 +936,9 @@ class App:
                             self.console_scroll = min(len(self.terminal_screen.history), self.console_scroll + moved)
                 elif event.kind == "exit":
                     self.terminal_port = None
+                    self.tag_notebook.flush()
+                    if self.field_session is not None:
+                        self.field_session.mark_unknown()
             if capture_error:
                 self._show_output("Raw capture stopped", capture_error, back="console")
         if self.flash_session is not None:
@@ -918,13 +1008,105 @@ class App:
             snapshot = self.key_activity.snapshot()
             key_count = len(snapshot.keys) if snapshot is not None else 0
             if key == "ESC":
+                self.key_activity_tracking = False
+                self.field_session = None
+                self.field_expected_tag = None
                 self._screen("console")
             elif key == "CTRL_C" and self.terminal is not None and self.terminal.alive:
                 self.terminal.interrupt()
+            elif key.char.lower() == "s":
+                self._save_field_session("key_activity")
             elif key in {"UP", "DOWN", "LEFT", "RIGHT", "PAGEUP", "PAGEDOWN"}:
                 step = 2 if key in {"LEFT", "RIGHT", "PAGEUP", "PAGEDOWN"} else 1
                 direction = -1 if key in {"UP", "LEFT", "PAGEUP"} else 1
                 self.key_row = max(0, min(max(0, key_count - 1), self.key_row + direction * step))
+            return
+        if self.screen == "field_activity":
+            if key == "ESC":
+                self.tag_notebook.flush()
+                self.field_session = None
+                self.field_expected_tag = None
+                self._screen("console")
+            elif key == "CTRL_C" and self.terminal is not None and self.terminal.alive:
+                self.terminal.interrupt()
+            elif key.char.lower() == "s":
+                self._save_field_session("field_activity")
+            elif key.char.lower() == "n":
+                self.tag_return_screen = "field_activity"
+                self._screen("tags")
+            elif key.char.lower() == "v" and self.field_session is not None \
+                    and self.field_session.workflow_key in {"em_clone", "hid_clone", "indala_clone"} \
+                    and self.last_clone_tag is not None:
+                self._prepare_tag_verify(self.last_clone_tag, back="field_activity")
+            elif key == "UP":
+                self.scroll = max(0, self.scroll - 1)
+            elif key == "DOWN":
+                self.scroll += 1
+            elif key == "PAGEUP":
+                self.scroll = max(0, self.scroll - 8)
+            elif key == "PAGEDOWN":
+                self.scroll += 8
+            return
+        if self.screen == "tags":
+            records = self._tag_records()
+            if key == "ESC":
+                self._screen(self.tag_return_screen)
+            elif key.char.lower() == "s":
+                self._save_tag_notebook("tags")
+            else:
+                nav = navigation(key)
+                if nav == "UP" and records:
+                    self.row_index = (self.row_index - 1) % len(records)
+                elif nav == "DOWN" and records:
+                    self.row_index = (self.row_index + 1) % len(records)
+                elif nav.name in {"LEFT", "PAGEUP"} and records:
+                    self.row_index = max(0, self.row_index - 5)
+                elif nav.name in {"RIGHT", "PAGEDOWN"} and records:
+                    self.row_index = min(len(records) - 1, self.row_index + 5)
+                elif nav == "ENTER" and records:
+                    self.tag_index = self.row_index
+                    self._screen("tag_detail")
+            return
+        if self.screen == "tag_detail":
+            records = self._tag_records()
+            record = records[self.tag_index] if self.tag_index < len(records) else None
+            if key == "ESC":
+                self._screen("tags", self.tag_index)
+            elif key.char.lower() == "s":
+                self._save_tag_notebook("tag_detail")
+            elif key.char.lower() == "c" and record is not None:
+                self._open_tag_action(record, clone=True)
+            elif key.char.lower() == "e" and record is not None:
+                self._open_tag_action(record, clone=False)
+            elif key.char.lower() == "v" and record is not None:
+                self._prepare_tag_verify(record, back="tag_detail")
+            elif key == "UP":
+                self.scroll = max(0, self.scroll - 1)
+            elif key == "DOWN":
+                self.scroll += 1
+            return
+        if self.screen == "tag_verify_confirm":
+            if key == "ESC":
+                self.pending_verification_tag = None
+                self._screen(self.verify_return_screen)
+            elif key == "ENTER" and self.pending_verification_tag is not None:
+                if self.active is None:
+                    self._show_output("Select a Proxmark", "Choose a connection before readback.",
+                                      back=self.verify_return_screen)
+                    return
+                record = self.pending_verification_tag
+                self.pending_verification_tag = None
+                workflow = next(item for item in WORKFLOWS
+                                if item.command == readback_command(record))
+                if not self._guide_available(workflow, back=self.verify_return_screen):
+                    return
+                try:
+                    self._close_terminal()
+                except (OSError, RuntimeError) as exc:
+                    self._show_output("Readback blocked", f"Could not end the prior client session: {exc}",
+                                      back=self.verify_return_screen)
+                    return
+                self._run_command(workflow.command, workflow=workflow, expected_tag=record)
             return
         if self.screen == "flash_progress":
             if self.flash_session is None:
@@ -1029,7 +1211,10 @@ class App:
                 elif item == "Key activity":
                     self._screen("key_workflows")
                 elif item == "Field workflows":
-                    self._screen("workflow_list")
+                    self._screen("workflow_categories", self.workflow_category_index)
+                elif item == "Tag notebook":
+                    self.tag_return_screen = "home"
+                    self._screen("tags")
                 elif item == "Quick actions":
                     self._screen("quick")
                 elif item == "Flash device":
@@ -1163,20 +1348,38 @@ class App:
                     self.entry, self.entry_kind = options[self.row_index][1], "command"
                     self.entry_back = "key_workflows"
                     self._screen("entry_command")
-        elif self.screen == "workflow_list":
+        elif self.screen == "workflow_categories":
             if key == "ESC":
                 self._screen("home")
             elif key == "UP":
-                self.row_index = (self.row_index - 1) % len(WORKFLOWS)
+                self.row_index = (self.row_index - 1) % len(WORKFLOW_CATEGORIES)
             elif key == "DOWN":
-                self.row_index = (self.row_index + 1) % len(WORKFLOWS)
+                self.row_index = (self.row_index + 1) % len(WORKFLOW_CATEGORIES)
             elif key.name in {"PAGEUP", "LEFT"}:
                 self.row_index = max(0, self.row_index - 5)
             elif key.name in {"PAGEDOWN", "RIGHT"}:
-                self.row_index = min(len(WORKFLOWS) - 1, self.row_index + 5)
+                self.row_index = min(len(WORKFLOW_CATEGORIES) - 1, self.row_index + 5)
+            elif key == "ENTER":
+                self.workflow_category_index = self.row_index
+                self.workflow_category = WORKFLOW_CATEGORIES[self.row_index]
+                self._screen("workflow_list")
+        elif self.screen == "workflow_list":
+            guides = workflows_by_category(self.workflow_category)
+            if key == "ESC":
+                self._screen("workflow_categories", self.workflow_category_index)
+            elif key == "UP":
+                self.row_index = (self.row_index - 1) % len(guides)
+            elif key == "DOWN":
+                self.row_index = (self.row_index + 1) % len(guides)
+            elif key.name in {"PAGEUP", "LEFT"}:
+                self.row_index = max(0, self.row_index - 5)
+            elif key.name in {"PAGEDOWN", "RIGHT"}:
+                self.row_index = min(len(guides) - 1, self.row_index + 5)
             elif key == "ENTER":
                 self.workflow_index = self.row_index
-                self.selected_workflow = WORKFLOWS[self.row_index]
+                self.selected_workflow = guides[self.row_index]
+                self.workflow_return_screen = "workflow_detail"
+                self.pending_tag_action = None
                 self._screen("workflow_detail")
         elif self.screen == "workflow_detail":
             if key == "ESC":
@@ -1196,7 +1399,8 @@ class App:
         elif self.screen == "workflow_confirm":
             if key == "ESC":
                 self.pending_workflow_command = None
-                self._screen("workflow_detail")
+                self.pending_tag_action = None
+                self._screen(self.workflow_return_screen)
             elif key == "UP":
                 self.scroll = max(0, self.scroll - 1)
             elif key == "DOWN":
@@ -1204,7 +1408,13 @@ class App:
             elif key == "ENTER" and self.pending_workflow_command is not None:
                 command = self.pending_workflow_command
                 self.pending_workflow_command = None
-                self._run_command(command)
+                if self.selected_workflow is not None and self.selected_workflow.impact == "write":
+                    self.last_clone_tag = (self.pending_tag_action
+                                           if self.pending_tag_action is not None
+                                           and command == clone_command(self.pending_tag_action)
+                                           else None)
+                self.pending_tag_action = None
+                self._run_command(command, workflow=self.selected_workflow)
         elif self.screen == "quick":
             if key == "ESC":
                 self._screen("home")
@@ -1461,7 +1671,7 @@ class App:
         if key == "ESC":
             target = {"search": "catalog", "pin": "devices", "bwm_passkey": "devices",
                       "endpoint": "devices", "command": self.entry_back,
-                      "workflow_command": "workflow_detail"}.get(self.entry_kind, "home")
+                      "workflow_command": self.workflow_return_screen}.get(self.entry_kind, "home")
             self._screen(target)
         elif key == "BACKSPACE":
             self.entry = self.entry[:-1]
@@ -1501,22 +1711,21 @@ class App:
                 try:
                     command = validate_workflow_command(workflow, value)
                 except ValueError as exc:
-                    self._show_output("Check workflow input", str(exc), back="workflow_detail")
+                    self._show_output("Check workflow input", str(exc), back=self.workflow_return_screen)
                     return
-                if self.active is None:
-                    self._show_output("Select a Proxmark", "Choose the USB or Bluetooth connection in Connections before running this workflow.", back="workflow_detail")
+                if self.active is None and not self._guide_works_offline(workflow, command):
+                    self._show_output("Select a Proxmark", "Choose the USB or Bluetooth connection in Connections before running this workflow.", back=self.workflow_return_screen)
                     return
-                if self.catalog is not None and self.catalog.get(workflow.command) is None:
-                    self._show_output("Unavailable command", "The selected upstream client does not list this workflow command. Browse All commands for this version.", back="workflow_detail")
+                if not self._guide_available(workflow, back=self.workflow_return_screen):
                     return
                 if workflow.requires_confirmation:
                     self.pending_workflow_command = command
-                    action = {"write": "write a tag", "simulate": "emulate a tag",
-                              "test": "send a sequence of simulated IDs"}[workflow.impact]
-                    self._show_output("Confirm field action", f"This will {action} using the selected Proxmark.\n\n{command}\n\nPress Enter to run; Esc cancels.", back="workflow_detail")
+                    action = {"write": "change the target card", "simulate": "emulate a tag",
+                              "test": "send an active command"}[workflow.impact]
+                    self._show_output("Confirm field action", f"This will {action} using the selected Proxmark.\n\n{command}\n\nPress Enter to run; Esc cancels.", back=self.workflow_return_screen)
                     self.screen = "workflow_confirm"
                 else:
-                    self._run_command(command)
+                    self._run_command(command, workflow=workflow)
         elif (key.char and (self.entry_kind == "command" or len(self.entry) < 512)
               and ord(key.char[0]) >= 32):
             self.entry += key.char
@@ -1529,6 +1738,66 @@ class App:
         if self.key_activity.snapshot() is not None:
             options.append(("View last activity", None))
         return options + list(KEY_WORKFLOWS)
+
+    def _tag_records(self) -> list[TagRecord]:
+        return sorted(self.tag_notebook.records, key=lambda item: item.last_seen, reverse=True)
+
+    def _save_tag_notebook(self, back: str) -> None:
+        if self.tag_store_error is not None:
+            self._show_output("Tag save blocked", "The existing notebook could not be loaded. Inspect its file in Files before saving new records: " + self.tag_store_error, back=back)
+            return
+        try:
+            path = self.tag_notebook.save()
+        except (OSError, ValueError) as exc:
+            self._show_output("Tag save failed", str(exc), back=back)
+        else:
+            limit = " The 500-record limit was reached; later new IDs were not recorded." if self.tag_notebook.overflowed else ""
+            self._show_output("Tags saved", f"Saved {len(self.tag_notebook.records)} tag records to {path}. The file may contain credential IDs.{limit}", back=back)
+
+    def _save_field_session(self, back: str) -> None:
+        if self.field_session is None:
+            self._show_output("Nothing to save", "Run a field workflow first.", back=back)
+            return
+        try:
+            session_path = self.field_session.save(self.workspace)
+        except (OSError, ValueError) as exc:
+            self._show_output("Session save failed", str(exc), back=back)
+            return
+        detail = (f"Session text: {session_path}\n"
+                  "Use Tag notebook > S to save observed IDs. Binary trace and sample data need "
+                  "upstream trace save or data save commands.")
+        self._show_output("Field session saved", detail, back=back)
+
+    def _open_tag_action(self, record: TagRecord, *, clone: bool) -> None:
+        command = clone_command(record) if clone else simulation_command(record)
+        if command is None:
+            self._show_output("No supported command", "This record does not contain enough verified data for that action. Use All commands to inspect the upstream options.", back="tag_detail")
+            return
+        workflow = next((item for item in WORKFLOWS
+                         if command == item.command or command.startswith(item.command + " ")), None)
+        if workflow is None:
+            self._show_output("No guided command", "This tag format has no matching guided workflow in the current PM0 build.", back="tag_detail")
+            return
+        self.selected_workflow = workflow
+        self.workflow_return_screen = "tag_detail"
+        self.pending_tag_action = record if clone else None
+        self.entry = command
+        self.entry_kind = "workflow_command"
+        self._screen("entry_workflow_command")
+
+    def _prepare_tag_verify(self, record: TagRecord, *, back: str) -> None:
+        self.pending_verification_tag = record
+        self.verify_return_screen = back
+        if record.protocol == "ISO14443A":
+            detail = ("Place one card on the HF antenna. Enter runs hf 14a reader and "
+                      "compares its reported UID with this saved record. The current client "
+                      "session will close first; finish its command before continuing. Esc cancels.")
+        else:
+            detail = ("Remove the original tag. Place only the candidate tag on the LF antenna. "
+                      "Enter starts a fresh client session and runs lf search to compare its "
+                      "reported ID. Finish the current command first; Esc cancels.")
+        self._show_output("Read back tag ID", detail, back=back)
+        self.screen = "tag_verify_confirm"
 
     def _files(self) -> list[Path]:
         try:
@@ -1614,14 +1883,45 @@ class App:
                          "Up scroll  Ctrl+P/N hist  Esc home")
         elif self.screen == "key_activity":
             self._render_key_activity(draw)
+        elif self.screen == "field_activity":
+            snapshot = self.field_session.snapshot() if self.field_session is not None else None
+            self._title(draw, snapshot.label if snapshot else "Field activity")
+            if snapshot is None:
+                lines = ["No active field workflow."]
+            else:
+                state = {"running": "Live output", "recorded": "Saved text",
+                         "unknown": "Client closed"}.get(snapshot.status, "Output")
+                lines = [f"{state} · {snapshot.bytes_seen} bytes", snapshot.summary]
+                if self.field_expected_tag is not None:
+                    lines.append("ID readback: " + self.field_verification)
+                for finding in snapshot.findings:
+                    if finding != snapshot.summary:
+                        lines.append(finding)
+                if snapshot.truncated:
+                    lines.append("Session text limited to 256 KiB")
+                if self.tag_notebook.overflowed:
+                    lines.append("Tag notebook full: 500 records")
+                lines.extend(("", *snapshot.lines[-5:]))
+            self._text_lines(draw, _wrap(draw, "\n".join(lines), 300), top=48, visible=8)
+            footer = ("S save text  V readback  N tags  Esc raw"
+                      if snapshot is not None and snapshot.workflow_key in {"em_clone", "hid_clone", "indala_clone"}
+                      and self.last_clone_tag is not None else
+                      "S save text  N tags  Ctrl+C stop  Esc raw")
+            self._footer(draw, footer)
         elif self.screen == "key_workflows":
             self._title(draw, "Key workflows")
             self._list(draw, [item[0] for item in self._key_workflow_options()], self.row_index,
                        top=47, row_height=20, visible=5)
             self._footer(draw, "Enter edit command  Esc home")
-        elif self.screen == "workflow_list":
+        elif self.screen == "workflow_categories":
             self._title(draw, "Field workflows")
-            self._list(draw, [item.label for item in WORKFLOWS], self.row_index,
+            self._list(draw, [f"{category}  ({len(workflows_by_category(category))})"
+                              for category in WORKFLOW_CATEGORIES], self.row_index,
+                       top=47, row_height=20, visible=5, page_aligned=True)
+            self._footer(draw, "Left/Right page  Enter category")
+        elif self.screen == "workflow_list":
+            self._title(draw, self.workflow_category)
+            self._list(draw, [item.label for item in workflows_by_category(self.workflow_category)], self.row_index,
                        top=47, row_height=20, visible=5, page_aligned=True)
             self._footer(draw, "Left/Right page  Enter guide")
         elif self.screen == "workflow_detail":
@@ -1632,6 +1932,45 @@ class App:
                            "\n" + workflow.input_hint + "\n\nRuns on selected connection.")
                 self._text_lines(draw, _wrap(draw, details, 300), top=48, visible=8)
             self._footer(draw, "Enter edit/run  Up/Down read")
+        elif self.screen == "tags":
+            title = ("Tag notebook !" if self.tag_store_error else
+                     "Tag notebook · FULL" if self.tag_notebook.overflowed else "Tag notebook")
+            self._title(draw, title)
+            records = self._tag_records()
+            if records:
+                labels = [f"{record.protocol} {record.identifier} · {record.count}"
+                          for record in records]
+                self._list(draw, labels, self.row_index, top=47, row_height=20,
+                           visible=5, page_aligned=True)
+            else:
+                draw.text((8, 55), "Saved tag file could not load." if self.tag_store_error
+                          else "No tag records yet.", font=FONT, fill=t.muted)
+                draw.text((8, 75), "Inspect it in Files." if self.tag_store_error
+                          else "Run a tag read workflow.", font=FONT, fill=t.muted)
+            self._footer(draw, "Save blocked; inspect Files" if self.tag_store_error else
+                         "500-record limit  S save  Enter details" if self.tag_notebook.overflowed else
+                         "S save  Left/Right page  Enter details")
+        elif self.screen == "tag_detail":
+            records = self._tag_records()
+            record = records[self.tag_index] if self.tag_index < len(records) else None
+            self._title(draw, record.protocol if record else "Tag")
+            if record is not None:
+                evidence = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", record.raw_output)
+                evidence = "".join(char for char in evidence[-500:]
+                                   if char in "\n\t" or ord(char) >= 32)
+                details = (f"ID: {record.identifier}\nSeen: {record.count}\n"
+                           f"Source: {record.source_command}\nEvidence: {evidence}\n"
+                           f"Raw: {record.raw or 'not reported'}\nLast: {record.last_seen}\n\n")
+                if record.protocol == "ISO14443A":
+                    details += ("HF UID history only. Readback compares the UID from a fresh "
+                                "ISO14443-A read; it does not verify card memory.")
+                else:
+                    details += ("Clone and emulate require the exact supported tag data. "
+                                "Readback compares the ID reported by a new LF search.")
+                self._text_lines(draw, _wrap(draw, details, 300), top=48, visible=8)
+            self._footer(draw, "V readback  S save  Esc back" if record is not None
+                         and record.protocol == "ISO14443A" else
+                         "C clone  E emulate  V readback  S save")
         elif self.screen == "quick":
             self._title(draw, "Quick actions")
             self._list(draw, [label for label, _ in QUICK], self.row_index, top=47, row_height=20, visible=5)
@@ -1645,7 +1984,7 @@ class App:
             self._list(draw, [item.label for item in self.verify_connections], self.row_index,
                        top=47, row_height=20, visible=5)
             self._footer(draw, "Confirm same device  Enter probe")
-        elif self.screen in {"flash_confirm", "flash_progress", "flash_verify_pending", "flash_same_device_confirm", "flash_start_same_device_confirm", "flash_wireless_prior_confirm", "offline_activate_confirm", "workflow_confirm", "output"}:
+        elif self.screen in {"flash_confirm", "flash_progress", "flash_verify_pending", "flash_same_device_confirm", "flash_start_same_device_confirm", "flash_wireless_prior_confirm", "offline_activate_confirm", "workflow_confirm", "tag_verify_confirm", "output"}:
             self._title(draw, self.output_title)
             self._text_lines(draw, self.output_lines, top=48, visible=8)
             footer = "Up/Down review  Enter next/flash" if self.screen == "flash_confirm" else (
@@ -1657,6 +1996,7 @@ class App:
                 "Enter check  Esc back" if self.screen == "flash_verify_pending" else
                 "Enter confirm same device  Esc cancel" if self.screen in {"flash_same_device_confirm", "flash_start_same_device_confirm"} else
                 "Enter run  Esc cancel" if self.screen == "workflow_confirm" else
+                "Enter readback  Esc cancel" if self.screen == "tag_verify_confirm" else
                 "Enter yes  Esc cancel" if self.screen == "flash_wireless_prior_confirm" else
                 "Enter select  Esc cancel" if self.screen == "offline_activate_confirm" else
                 "Up/Down scroll  Esc back")
@@ -1783,7 +2123,7 @@ class App:
         else:
             draw.text((13, 113), "Waiting for upstream key output", font=FONT, fill=t.muted)
             draw.text((13, 131), "Esc shows every raw line", font=SMALL, fill=t.muted)
-        self._footer(draw, "Esc raw console  Up/Dn key  Left/Right page")
+        self._footer(draw, "S save  Esc raw  Up/Dn key  Left/Right page")
 
     def _title(self, draw, title: str) -> None:
         draw.text((8, 29), _fit(draw, title, 304, TITLE), font=TITLE, fill=self.theme.text)

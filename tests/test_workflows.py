@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import unittest
 
-from pm0.workflows import WORKFLOWS, validate_workflow_command
+from pm0.workflows import (
+    WORKFLOWS, WORKFLOW_CATEGORIES, Workflow, grouped_workflows,
+    validate_workflow_command, workflows_by_category,
+)
 
 
 class WorkflowTests(unittest.TestCase):
@@ -77,6 +80,139 @@ class WorkflowTests(unittest.TestCase):
                     "hf 14a sniff && lf sniff", "hf 14a sniff 'open"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.run_command("hf_sniff", bad)
+
+    def test_categories_preserve_menu_order_and_positional_workflow_api(self):
+        legacy = Workflow("example", "Example", "hf search", "hf search",
+                          "Example", "read", "One card")
+        self.assertEqual(legacy.category, "Advanced")
+        groups = grouped_workflows()
+        self.assertEqual(tuple(category for category, _ in groups), WORKFLOW_CATEGORIES)
+        self.assertEqual(sum(len(guides) for _, guides in groups), len(WORKFLOWS))
+        for category, guides in groups:
+            self.assertEqual(guides, workflows_by_category(category))
+            self.assertTrue(all(guide.category == category for guide in guides))
+        with self.assertRaises(ValueError):
+            workflows_by_category("Missing")
+
+    def test_new_read_capture_and_advanced_guides(self):
+        for key, command in (
+            ("hf_search", "hf search"),
+            ("hf_14a_info", "hf 14a info -nsv"),
+            ("mf_rdbl", "hf mf rdbl --blk 0 -k A0A1A2A3A4A5"),
+            ("mf_dump", "hf mf dump --4k -f classic.bin"),
+            ("mf_ndefread", "hf mf ndefread -v"),
+            ("mfu_info", "hf mfu info"),
+            ("mfu_rdbl", "hf mfu rdbl -b 4"),
+            ("mfu_dump", "hf mfu dump -f ntag"),
+            ("mfu_ndefread", "hf mfu ndefread"),
+            ("trace_save", "trace save -1 -f capture"),
+            ("hf_14a_apdu", "hf 14a apdu -st -d 00A4040000"),
+            ("emv_reader", "emv reader -v"),
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(self.run_command(key, command), command)
+        for key, command in (
+            ("mf_rdbl", "hf mf rdbl"),
+            ("mfu_rdbl", "hf mfu rdbl --blk 4"),
+            ("trace_save", "trace save -1"),
+            ("hf_14a_apdu", "hf 14a apdu -d 0GG0"),
+        ):
+            with self.subTest(key=key, command=command), self.assertRaises(ValueError):
+                self.run_command(key, command)
+        self.assertTrue(self.workflows["hf_14a_apdu"].requires_confirmation)
+
+    def test_classic_write_and_restore_require_complete_values(self):
+        block = "hf mf wrbl --blk 1 -d 000102030405060708090a0b0c0d0e0f"
+        self.assertEqual(self.run_command("mf_wrbl", block), block)
+        self.assertEqual(self.run_command("mf_restore", "hf mf restore --4k -f classic.bin"),
+                         "hf mf restore --4k -f classic.bin")
+        self.assertEqual(self.run_command("mf_ndefwrite", "hf mf ndefwrite -d 0300FE"),
+                         "hf mf ndefwrite -d 0300FE")
+        self.assertEqual(self.run_command("mf_ndefwrite", "hf mf ndefwrite -f message.bin"),
+                         "hf mf ndefwrite -f message.bin")
+        for key, command in (
+            ("mf_wrbl", "hf mf wrbl -d 00"),
+            ("mf_wrbl", "hf mf wrbl --blk 1 -d 00"),
+            ("mf_restore", "hf mf restore --4k"),
+            ("mf_ndefwrite", "hf mf ndefwrite"),
+            ("mf_ndefwrite", "hf mf ndefwrite -d 123"),
+            ("mf_ndefwrite", "hf mf ndefwrite -d -f message.bin"),
+        ):
+            with self.subTest(key=key, command=command), self.assertRaises(ValueError):
+                self.run_command(key, command)
+
+    def test_ultralight_write_uses_current_block_option_and_data_sizes(self):
+        for data in ("01234567", "000102030405060708090A0B0C0D0E0F"):
+            line = f"hf mfu wrbl -b 4 -d {data}"
+            self.assertEqual(self.run_command("mfu_wrbl", line), line)
+        self.assertEqual(self.run_command("mfu_restore", "hf mfu restore -f ntag.bin"),
+                         "hf mfu restore -f ntag.bin")
+        for line in ("hf mfu ndefwrite --text Hello",
+                     "hf mfu ndefwrite --uri https://proxmark.com",
+                     "hf mfu ndefwrite -d 0300FE",
+                     "hf mfu ndefwrite -f message.bin"):
+            self.assertEqual(self.run_command("mfu_ndefwrite", line), line)
+        for key, command in (
+            ("mfu_wrbl", "hf mfu wrbl --blk 4 -d 01234567"),
+            ("mfu_wrbl", "hf mfu wrbl -b 4 -d 0123"),
+            ("mfu_restore", "hf mfu restore"),
+            ("mfu_ndefwrite", "hf mfu ndefwrite"),
+            ("mfu_ndefwrite", "hf mfu ndefwrite -d 123"),
+            ("mfu_ndefwrite", "hf mfu ndefwrite -d --text Hello"),
+        ):
+            with self.subTest(key=key, command=command), self.assertRaises(ValueError):
+                self.run_command(key, command)
+
+    def test_indala_sim_accepts_exact_upstream_raw_alias(self):
+        for options in ("--raw a0000000a0002021", "--heden 888", "--fc 123 --cn 1337"):
+            line = "lf indala sim " + options
+            self.assertEqual(self.run_command("indala_sim", line), line)
+        for line in ("lf indala sim", "lf indala sim --raw abc"):
+            with self.assertRaises(ValueError):
+                self.run_command("indala_sim", line)
+        self.assertTrue(self.workflows["indala_sim"].requires_confirmation)
+
+    def test_generic_nfc_identify_keycheck_and_saved_capture_guides(self):
+        for key, command in (
+            ("hf_14a_reader", "hf 14a reader -@"),
+            ("mf_info", "hf mf info -v"),
+            ("mf_fchk", "hf mf fchk --1k -k FFFFFFFFFFFF"),
+            ("hf_14a_ndefread", "hf 14a ndefread -f message"),
+            ("emv_search", "emv search -st"),
+            ("data_save", "data save --wave -f lf_capture"),
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(self.run_command(key, command), command)
+        with self.assertRaisesRegex(ValueError, "filename"):
+            self.run_command("data_save", "data save --wave")
+
+    def test_generic_ndef_write_and_format_are_guarded(self):
+        for command in ("hf 14a ndefwrite -d 0000",
+                        "hf 14a ndefwrite -f message.bin"):
+            self.assertEqual(self.run_command("hf_14a_ndefwrite", command), command)
+        for command in ("hf 14a ndefwrite", "hf 14a ndefwrite -d 123",
+                        "hf 14a ndefwrite -d -f message.bin"):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                self.run_command("hf_14a_ndefwrite", command)
+        self.assertEqual(self.run_command("hf_14a_ndefformat", "hf 14a ndefformat -v"),
+                         "hf 14a ndefformat -v")
+        for key in ("hf_14a_ndefwrite", "hf_14a_ndefformat"):
+            self.assertTrue(self.workflows[key].requires_confirmation)
+
+    def test_native_brute_and_hf_sim_require_explicit_values_and_confirmation(self):
+        self.assertEqual(self.run_command("em_brute", "lf em 410x brute -f ids.txt"),
+                         "lf em 410x brute -f ids.txt")
+        with self.assertRaisesRegex(ValueError, "filename"):
+            self.run_command("em_brute", "lf em 410x brute")
+        for command in ("hf 14a sim -t 1 -u 11223344",
+                        "hf 14a sim --type 2 --uid 11223344556677"):
+            self.assertEqual(self.run_command("hf_14a_sim", command), command)
+        for command in ("hf 14a sim", "hf 14a sim -t 0", "hf 14a sim -t 16",
+                        "hf 14a sim -t x", "hf 14a sim -t 1 --uid 123"):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                self.run_command("hf_14a_sim", command)
+        for key in ("em_brute", "hf_14a_sim"):
+            self.assertTrue(self.workflows[key].requires_confirmation)
 
 
 if __name__ == "__main__":
