@@ -8,7 +8,7 @@ even if their help format changes; the interactive console is authoritative.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import argparse
 import ast
 import json
@@ -243,44 +243,82 @@ def _audit_python_imports(path: Path, root: Path) -> tuple[tuple[ScriptImport, .
     return imports, "; ".join(errors) or None
 
 
-def discover_scripts(source_root: Path) -> list[CommandEntry]:
-    """Index scripts shipped beside this exact upstream client build.
-
-    We preserve each filename and its extension: upstream searches Lua, then
-    CMD, then Python for extensionless names, so a command without the
-    extension can execute a different script when stems overlap.
-    """
-    source_root = Path(source_root)
+def _script_files(source_root: Path) -> list[tuple[Path, Path, Path]]:
+    """Enumerate bundled scripts without executing or statically auditing them."""
+    source_root = Path(source_root).resolve()
     roots = (
         (source_root / "client" / "luascripts", ".lua"),
         (source_root / "client" / "cmdscripts", ".cmd"),
         (source_root / "client" / "pyscripts", ".py"),
     )
-    entries: list[CommandEntry] = []
+    files: list[tuple[Path, Path, Path]] = []
     for root, suffix in roots:
-        if not root.is_dir():
+        if not root.is_dir() or source_root not in root.resolve().parents:
             continue
         for path in sorted(root.rglob("*")):
-            if not path.is_file() or path.suffix.lower() != suffix:
+            if (path.is_symlink() or not path.is_file() or path.suffix.lower() != suffix
+                    or source_root not in path.resolve().parents):
                 continue
             relative = path.relative_to(root)
-            name = relative.as_posix()
-            kind = {".lua": "Lua", ".cmd": "command", ".py": "Python"}[path.suffix.lower()]
-            imports, audit_error = _audit_python_imports(path, root) if suffix == ".py" else ((), None)
-            details = f"{kind} script: {name}\nRun: script run {name}"
-            if path.name.startswith("_") or (suffix == ".py" and len(relative.parts) > 1):
-                details += "\nThis file may be a library/helper; direct execution is unverified"
-            if imports:
-                hints = ", ".join(f"{item.module} ({item.usage}"
-                                  + (f"; bundled {item.bundled_source}" if item.bundled_source else "")
-                                  + ")" for item in imports)
-                details += f"\nThird-party Python imports (static audit): {hints}"
-            if audit_error:
-                details += f"\nStatic audit error: {audit_error}"
-            details += "\nExecution status: indexed, not individually verified"
-            entries.append(CommandEntry(name, f"{kind} script ({relative})",
-                                        details, "script", None, path, imports, audit_error))
+            files.append((root, path, relative))
+    return files
+
+
+def discover_scripts(source_root: Path, *, only_names: set[str] | None = None) -> list[CommandEntry]:
+    """Index scripts shipped beside this exact upstream client build.
+
+    We preserve each filename and its extension: upstream searches Lua, then
+    CMD, then Python for extensionless names, so a command without the
+    extension can execute a different script when stems overlap. ``only_names``
+    avoids re-auditing scripts already described in a verified cached catalog.
+    """
+    entries: list[CommandEntry] = []
+    for root, path, relative in _script_files(source_root):
+        name = relative.as_posix()
+        if only_names is not None and name not in only_names:
+            continue
+        suffix = path.suffix.lower()
+        kind = {".lua": "Lua", ".cmd": "command", ".py": "Python"}[suffix]
+        imports, audit_error = _audit_python_imports(path, root) if suffix == ".py" else ((), None)
+        details = f"{kind} script: {name}\nRun: script run {name}"
+        if path.name.startswith("_") or (suffix == ".py" and len(relative.parts) > 1):
+            details += "\nThis file may be a library/helper; direct execution is unverified"
+        if imports:
+            hints = ", ".join(f"{item.module} ({item.usage}"
+                              + (f"; bundled {item.bundled_source}" if item.bundled_source else "")
+                              + ")" for item in imports)
+            details += f"\nThird-party Python imports (static audit): {hints}"
+        if audit_error:
+            details += f"\nStatic audit error: {audit_error}"
+        details += "\nExecution status: indexed, not individually verified"
+        entries.append(CommandEntry(name, f"{kind} script ({relative})",
+                                    details, "script", None, path, imports, audit_error))
     return entries
+
+
+def load_reconciled_catalog(path: Path, source_root: Path) -> Catalog:
+    """Read a verified bundle's cached catalog with current PM0 display fixes.
+
+    This keeps the exact cached command set and never modifies the bundle. It
+    removes old help section headings and adds script files that older PM0
+    builders omitted, using a quick directory scan before auditing only the
+    missing scripts. A missing cached script signals a broken selected bundle.
+    """
+    source_root = Path(source_root).resolve()
+    cached = load_catalog(path, source_root)
+    files = _script_files(source_root)
+    names = [relative.as_posix() for _, _, relative in files]
+    if len(names) != len(set(names)):
+        raise ValueError("Selected bundle has duplicate script paths")
+    commands = [replace(entry, help_text=_SECTION_DIVIDER.split(entry.help_text, maxsplit=1)[0].rstrip())
+                for entry in cached.entries if entry.kind == "command"]
+    scripts = {entry.path: entry for entry in cached.entries if entry.kind == "script"}
+    missing_files = scripts.keys() - set(names)
+    if missing_files:
+        raise ValueError(f"Selected bundle is missing catalog script: {sorted(missing_files)[0]}")
+    for entry in discover_scripts(source_root, only_names=set(names) - scripts.keys()):
+        scripts[entry.path] = entry
+    return Catalog(tuple(commands + [scripts[name] for name in names]), cached.missing_fulltext)
 
 
 def catalog_from_text(fulltext: str, markdown: str, source_root: Path) -> Catalog:

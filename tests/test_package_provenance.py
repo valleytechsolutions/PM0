@@ -14,6 +14,19 @@ from tools import verify_package
 
 
 class PackageProvenanceTests(unittest.TestCase):
+    def test_new_package_requires_both_generated_lua_modules(self):
+        from pm0.updater import GENERATED_LUA_MODULES
+
+        with self.assertRaisesRegex(verify_package.PackageVerificationError, "generated upstream Lua"):
+            verify_package._require_generated_lua({})
+        with self.assertRaisesRegex(verify_package.PackageVerificationError, "generated upstream Lua"):
+            verify_package._require_generated_lua({
+                "generated_lua": {GENERATED_LUA_MODULES[0][0]: {}}
+            })
+        verify_package._require_generated_lua({
+            "generated_lua": {name: {} for name, _, _ in GENERATED_LUA_MODULES}
+        })
+
     def test_debian_control_continuation_keeps_runtime_dependencies(self):
         fields = verify_package._control_fields(
             "Package: pm0\nDepends: python3 (>= 3.11), python3-pil,\n bluez, libreadline8t64\n")
@@ -24,7 +37,7 @@ class PackageProvenanceTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        self.bundle = make_bundle(self.root)
+        self.bundle = make_bundle(self.root, generated_lua=True)
         self.deb = self.root / f"pm0_{__version__}_arm64.deb"
         self.deb.write_bytes(b"package fixture")
         self.deb.with_name(self.deb.name + ".sha256").write_text(

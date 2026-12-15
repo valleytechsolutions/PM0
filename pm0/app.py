@@ -536,11 +536,12 @@ class App:
         self._show_output("Command catalog", "Reading the selected upstream client's command help and scripts…")
 
         def load():
-            from .catalog import build_catalog, load_catalog
+            from .catalog import build_catalog, load_reconciled_catalog
 
             source = self.client.parent.parent
             cached = source / "pm0-catalog.json"
-            return load_catalog(cached, source) if cached.is_file() else build_catalog(self.client, source)
+            return (load_reconciled_catalog(cached, source) if cached.is_file()
+                    else build_catalog(self.client, source))
 
         self._task("catalog", load)
 
@@ -554,9 +555,9 @@ class App:
             source = Path(self.client).parent.parent
             cached = source / "pm0-catalog.json"
             try:
-                from .catalog import load_catalog
+                from .catalog import load_reconciled_catalog
 
-                self.catalog = load_catalog(cached, source)
+                self.catalog = load_reconciled_catalog(cached, source)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 self._show_output("Catalog unavailable",
                                   f"Could not read the selected client's command catalog: {exc}. "

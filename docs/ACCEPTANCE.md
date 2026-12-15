@@ -15,15 +15,16 @@ verified. Do not publish an AppStore package on host evidence alone.
 - [ ] On the stock Cardputer Zero, record `cat /etc/os-release`,
   `dpkg --print-architecture`, `python3 --version`, and `df -h /`.
   Copy the package and its `.sha256` file to the device and run
-  `sha256sum -c pm0_0.1.18_arm64.deb.sha256` before installation.
-  Run `sudo apt install --simulate --no-remove ./pm0_0.1.18_arm64.deb`; confirm that its
+  `sha256sum -c pm0_0.1.20_arm64.deb.sha256` before installation.
+  Run `sudo apt install --simulate --no-remove ./pm0_0.1.20_arm64.deb`; confirm that its
   dependencies resolve and that no unrelated packages would be removed. Save
   the output. CI simulates installation on Debian Trixie ARM64, which does not
   prove resolution on the device's exact stock image.
 - [ ] Install the ARM64 `.deb` on stock Cardputer Zero OS through its package
   installer; launch PM0 from APPLaunch with the built-in screen and keyboard.
 - [ ] Confirm 320 × 170 rendering, readable scrolling and focus, all five
-  themes, the default green-on-black theme, suspend/resume, and clean exit.
+  themes, the default green-on-black theme, the black and gold PM0 crown in
+  APPLaunch and the app header, suspend/resume, and clean exit.
 - [ ] Confirm the USB Host switch is set right/down; use USB-C2 for external
   power during USB tests. Verify the PM0 user can open the discovered serial
   device without root.

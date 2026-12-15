@@ -12,6 +12,16 @@ Lua/Python probes import the built-in `pm3` bindings. This checks script engine
 and binding availability for that build. Hardware, graphical, external-tool,
 and per-script behavior still require separate testing.
 
+RRG also declares two generated Lua libraries in its client build:
+`lualibs/pm3_cmd.lua` from `include/pm3_cmd.h`, and
+`lualibs/mfc_default_keys.lua` from `client/dictionaries/mfc_default_keys.dic`.
+They are not tracked source files. PM0's bundle builder now runs the pinned
+upstream AWK generators, records generator, input, and output hashes in the
+manifest, and tests both `require` calls using the staged client's offline Lua
+engine. An older bundle assembled without these files can list scripts but
+fails to run scripts that import `commands` or the default key list; select a
+new verified bundle to obtain the generated libraries.
+
 The workflow also builds four AArch64 CPU recovery helpers. The bundle places
 them under the upstream `tools` tree, where `pm3_resources.find_tool()` searches
 relative to the bundled `client/pyscripts` directory. Their paths and hashes

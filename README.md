@@ -48,21 +48,20 @@ The Cardputer Zero runs AArch64 Linux. The CI bundle for a pinned upstream SHA c
 python3 tools/build_deb.py --bundle /path/to/pm0-bundle-<upstream-sha>-arm64.tar.gz
 ```
 
-For a local build on a Cardputer Zero, put the temporary package tree on its
-main filesystem instead of the small `/tmp` mount, and select gzip to reduce
-memory use. The default CI build continues to use xz:
+For a local build on a Cardputer Zero, select gzip to reduce memory use. The
+builder automatically stages under the output directory when the small `/tmp`
+mount cannot hold the embedded bundle. The default CI build uses xz:
 
 ```sh
-mkdir -p build/tmp
-TMPDIR="$PWD/build/tmp" python3 tools/build_deb.py --compression gzip \
+python3 tools/build_deb.py --compression gzip \
   --bundle /path/to/pm0-bundle-<upstream-sha>-arm64.tar.gz
 ```
 
-For this checkout, the output is `build/pm0_0.1.18_arm64.deb`. Verify its SHA-256 sidecar, then sideload the locally built package onto the Cardputer Zero and install it:
+For this checkout, the output is `build/pm0_0.1.20_arm64.deb`. Verify its SHA-256 sidecar, then sideload the locally built package onto the Cardputer Zero and install it:
 
 ```sh
-sha256sum -c pm0_0.1.18_arm64.deb.sha256
-sudo apt install --no-remove ./pm0_0.1.18_arm64.deb
+sha256sum -c pm0_0.1.20_arm64.deb.sha256
+sudo apt install --no-remove ./pm0_0.1.20_arm64.deb
 sudo udevadm control --reload-rules
 ```
 

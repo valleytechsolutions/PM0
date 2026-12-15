@@ -17,7 +17,8 @@ from pm0 import updater
 SHA = "a" * 40
 
 
-def make_bundle(folder: Path, *, sha: str = SHA, catalog: bytes = b"{}") -> Path:
+def make_bundle(folder: Path, *, sha: str = SHA, catalog: bytes = b"{}",
+                generated_lua: bool = False) -> Path:
     root = folder / "payload"
     bwm = b"bwm"
     files = {"client/proxmark3": b"#!/bin/sh\nexit 0\n", "pm0-catalog.json": catalog,
@@ -35,6 +36,10 @@ def make_bundle(folder: Path, *, sha: str = SHA, catalog: bytes = b"{}") -> Path
     profiles["pm5"]["bwm"] = updater.BWM_IMAGE
     profiles["pm5"]["bwm_sha512"] = updater.BWM_SHA512
     profiles["pm5"]["recovery"] = updater.PM5_RECOVERY_IMAGE
+    if generated_lua:
+        for target, generator, input_name in updater.GENERATED_LUA_MODULES:
+            for name in (target, generator, input_name):
+                files[name] = name.encode("utf-8")
     for name, body in files.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -52,6 +57,17 @@ def make_bundle(folder: Path, *, sha: str = SHA, catalog: bytes = b"{}") -> Path
         "profiles": profiles,
         "files": {name: hashlib.sha256(body).hexdigest() for name, body in files.items()},
     }
+    if generated_lua:
+        manifest["generated_lua"] = {
+            target: {
+                "generator": generator,
+                "generator_sha256": manifest["files"][generator],
+                "input": input_name,
+                "input_sha256": manifest["files"][input_name],
+                "sha256": manifest["files"][target],
+            }
+            for target, generator, input_name in updater.GENERATED_LUA_MODULES
+        }
     (root / updater.MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
     archive = folder / f"pm0-bundle-{sha}-arm64.tar.gz"
     with tarfile.open(archive, "w:gz") as tar:
@@ -63,6 +79,36 @@ def make_bundle(folder: Path, *, sha: str = SHA, catalog: bytes = b"{}") -> Path
 
 
 class UpdaterTests(unittest.TestCase):
+    def test_generated_lua_provenance_must_match_the_file_inventory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            make_bundle(folder)
+            root = folder / "payload"
+            manifest_path = root / updater.MANIFEST
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["generated_lua"] = {}
+            for target, generator, input_name in updater.GENERATED_LUA_MODULES:
+                for name in (target, generator, input_name):
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(name.encode("utf-8"))
+                    manifest["files"][name] = hashlib.sha256(path.read_bytes()).hexdigest()
+                manifest["generated_lua"][target] = {
+                    "generator": generator,
+                    "generator_sha256": manifest["files"][generator],
+                    "input": input_name,
+                    "input_sha256": manifest["files"][input_name],
+                    "sha256": manifest["files"][target],
+                }
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertEqual(updater.load_manifest(root, verify_files=True).sha, SHA)
+
+            target = updater.GENERATED_LUA_MODULES[0][0]
+            manifest["generated_lua"][target]["input_sha256"] = "0" * 64
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(updater.BundleError, "generated Lua provenance"):
+                updater.load_manifest(root, verify_files=True)
+
     def test_legacy_rdv4_probe_requires_exact_release_and_hashed_binary(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)

@@ -23,7 +23,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from pm0 import __version__
-from pm0.updater import MANIFEST, SOURCE_REPO, load_manifest
+from pm0.updater import GENERATED_LUA_MODULES, MANIFEST, SOURCE_REPO, load_manifest
 
 
 _SHA1 = re.compile(r"[0-9a-f]{40}\Z")
@@ -31,6 +31,13 @@ _SHA1 = re.compile(r"[0-9a-f]{40}\Z")
 
 class PackageVerificationError(RuntimeError):
     """A package or one of its claimed inputs differs from the reviewed build."""
+
+
+def _require_generated_lua(manifest: dict) -> None:
+    generated = manifest.get("generated_lua")
+    if not isinstance(generated, dict) or set(generated) != {
+            name for name, _, _ in GENERATED_LUA_MODULES}:
+        raise PackageVerificationError("Embedded bundle lacks generated upstream Lua modules")
 
 
 def _digest(path: Path) -> str:
@@ -152,6 +159,7 @@ def verify(bundle: Path, deb: Path, source_ref: Path, pm0_commit: str,
         if embedded_manifest != manifest_bytes:
             raise PackageVerificationError("Embedded bundle manifest differs from archive")
         selected = load_manifest(installed_bundle, verify_files=True, expected_sha=upstream_sha)
+        _require_generated_lua(selected.manifest)
         source = selected.manifest["source"]
         if any(source.get(key) != ref.get(key) for key in ("channel", "ref", "sha")):
             raise PackageVerificationError("Embedded bundle source differs from source-ref.json")

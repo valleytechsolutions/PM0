@@ -1,6 +1,6 @@
 {
   "package_name": "pm0",
-  "version": "0.1.19",
+  "version": "0.1.20",
   "app_name": "PM-Zero",
   "bin_name": "pm0",
   "description": "Cardputer Zero interface for the RfidResearchGroup Proxmark3 client",

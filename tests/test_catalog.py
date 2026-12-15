@@ -5,7 +5,9 @@ import sys
 import tempfile
 import unittest
 
-from pm0.catalog import Catalog, CommandEntry, build_catalog, catalog_from_text, load_catalog, parse_fulltext, parse_markdown
+from pm0.catalog import (Catalog, CommandEntry, build_catalog, catalog_from_text,
+                         load_catalog, load_reconciled_catalog, parse_fulltext,
+                         parse_markdown)
 
 
 FULL = (
@@ -83,6 +85,36 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(set(entries), {"script run", "trace list"})
         self.assertNotIn("Trace manipulation", entries["script run"][1])
         self.assertTrue(entries["script run"][1].endswith("script run <filename>"))
+
+    def test_reconciles_older_cached_catalog_without_rewriting_it(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scripts = root / "client/pyscripts"
+            scripts.mkdir(parents=True)
+            old = scripts / "known.py"
+            old.write_text("pass", encoding="utf-8")
+            (scripts / "_helper.py").write_text("pass", encoding="utf-8")
+            nested = scripts / "amiibo/__init__.py"
+            nested.parent.mkdir()
+            nested.write_text("pass", encoding="utf-8")
+            heading = "\n" + "=" * 87 + "\nnext category\n"
+            cached = Catalog((CommandEntry("script run", "Run script", "usage: script run" + heading),
+                              CommandEntry("known.py", "Known", "Cached help", "script", None, old)))
+            path = root / "pm0-catalog.json"
+            cached.save(path, root)
+            original = path.read_bytes()
+            result = load_reconciled_catalog(path, root)
+            self.assertEqual([item.path for item in result.entries],
+                             ["script run", "_helper.py", "amiibo/__init__.py", "known.py"])
+            self.assertEqual(result.get("script run").help_text, "usage: script run")
+            self.assertEqual(result.get("known.py").help_text, "Cached help")
+            self.assertIn("library/helper", result.get("_helper.py").help_text)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(load_reconciled_catalog(path, root), result)
+
+            old.unlink()
+            with self.assertRaisesRegex(ValueError, "missing catalog script"):
+                load_reconciled_catalog(path, root)
 
     def test_python_dependency_audit_distinguishes_import_contexts(self):
         with tempfile.TemporaryDirectory() as temp:
