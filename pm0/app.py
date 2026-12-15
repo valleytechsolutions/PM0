@@ -15,8 +15,11 @@ from uuid import uuid4
 from PIL import Image, ImageDraw, ImageFont
 
 from . import __version__
+from .apdu import MAX_APDU_BYTES, build_apdu_commands, normalize_apdu_hex, parse_apdu_response
+from .apdu_templates import APDU_TEMPLATES
 from .backend import Connection, discover_usb, find_client, probe_usb_identity, usb_access, validate_endpoint
 from .ble_bridge import BwmBridge
+from .classic_dump import ClassicDump, inspect_classic_file
 from .connections import bluetooth_connection_choices, pair_blueshark, pair_bwm, scan_bluetooth
 from .field_session import FieldSession
 from .key_activity import KeyActivity, KeyActivitySnapshot
@@ -31,12 +34,15 @@ from .workflows import (WORKFLOWS, WORKFLOW_CATEGORIES, Workflow,
 
 WIDTH, HEIGHT = 320, 170
 MAX_CONSOLE_CAPTURE_BYTES = 32 * 1024 * 1024
+_PROMPT_AT_END = re.compile(r"(?:^|\n)[ \t]*(?:\[[^\]\n]+\][ \t]*)?pm3[ \t]*-->[ \t]*\Z", re.I)
+_TERMINAL_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 MENU = (
     "Connections",
     "All commands",
     "Console",
     "Key activity",
     "Field workflows",
+    "APDU explorer",
     "Tag notebook",
     "Saved cards",
     "Quick actions",
@@ -206,9 +212,15 @@ class App:
         self.terminal_port = None
         self.terminal_screen = None
         self.console_scroll = 0
+        self._terminal_pending_command = False
+        self._terminal_pending_output = ""
+        self._terminal_pending_echo = ""
         self.key_activity = KeyActivity()
         self.key_activity_tracking = False
         self.key_row = 0
+        self.apdu_hex = ""
+        self.apdu_command = ""
+        self.apdu_template_index = 0
         self.selected_workflow: Workflow | None = None
         self.workflow_category = WORKFLOW_CATEGORIES[0]
         self.workflow_category_index = 0
@@ -233,6 +245,9 @@ class App:
         self.last_clone_tag: TagRecord | None = None
         self.tag_return_screen = "home"
         self.saved_file_path: Path | None = None
+        self.classic_dump: ClassicDump | None = None
+        self.classic_sector_index = 0
+        self.classic_block_index = 0
         self.verify_return_screen = "tag_detail"
         self.flash_plan = None
         self.pending_flash_choice = None
@@ -327,6 +342,9 @@ class App:
         self.terminal_port = None
         self.terminal_screen = None
         self.console_scroll = 0
+        self._terminal_pending_command = False
+        self._terminal_pending_output = ""
+        self._terminal_pending_echo = ""
         self.key_activity.reset()
         self.key_activity_tracking = False
         self.key_row = 0
@@ -420,7 +438,8 @@ class App:
             return False
 
     def _run_command(self, command: str, *, workflow: Workflow | None = None,
-                     expected_tag: TagRecord | None = None) -> None:
+                     expected_tag: TagRecord | None = None,
+                     result_screen: str | None = None) -> None:
         if self._ensure_terminal():
             try:
                 self.tag_notebook.begin_command(command)
@@ -434,15 +453,70 @@ class App:
                 ) if workflow is not None or self.key_activity.snapshot() is not None else None)
                 self.field_expected_tag = expected_tag
                 self.field_verification = "unverified"
+                self._terminal_command_sent(command)
                 self.terminal.send_line(command)
-                self._screen("key_activity" if self.key_activity.snapshot() is not None else
-                             "field_activity" if workflow is not None else "console")
+                self._screen(result_screen or
+                             ("key_activity" if self.key_activity.snapshot() is not None else
+                              "field_activity" if workflow is not None else "console"))
             except Exception as exc:
+                self._terminal_pending_command = False
+                self._terminal_pending_output = ""
+                self._terminal_pending_echo = ""
                 self.key_activity.reset()
                 self.key_activity_tracking = False
                 self.field_session = None
                 self.field_expected_tag = None
                 self._show_output("Command failed", str(exc))
+
+    def _terminal_command_sent(self, command: str | None = None) -> None:
+        """Invalidate any old displayed prompt before sending a new line."""
+        self._terminal_pending_command = True
+        self._terminal_pending_output = ""
+        self._terminal_pending_echo = re.sub(r"\s+", "", command) if command else ""
+
+    def _observe_terminal_prompt(self, chunk: str) -> None:
+        if not self._terminal_pending_command:
+            return
+        clean = _TERMINAL_ANSI.sub("", chunk).replace("\r", "\n")
+        self._terminal_pending_output = (self._terminal_pending_output + clean)[-8192:]
+        text = self._terminal_pending_output
+        prompt = _PROMPT_AT_END.search(text)
+        before_prompt = text[:prompt.start()] if prompt is not None else ""
+        echo_seen = (not self._terminal_pending_echo or
+                     self._terminal_pending_echo in re.sub(r"\s+", "", before_prompt))
+        if prompt is not None and before_prompt.strip() and echo_seen:
+            self._terminal_pending_command = False
+            self._terminal_pending_output = ""
+            self._terminal_pending_echo = ""
+
+    def _terminal_at_prompt(self) -> bool:
+        """Only send an explorer APDU when an existing client is idle."""
+        if self._terminal_pending_command or self.terminal_screen is None:
+            return False
+        text = "\n".join(self.terminal_screen.lines()).rstrip()
+        return bool(_PROMPT_AT_END.search(text))
+
+    def _run_apdu(self, value: str) -> None:
+        try:
+            apdu_hex = normalize_apdu_hex(value)
+            command = build_apdu_commands((apdu_hex,))[0]
+        except ValueError as exc:
+            self._show_output("Check APDU input", str(exc), back="apdu")
+            return
+        if self.active is None:
+            self._show_output("Select a Proxmark", "Choose a USB or Bluetooth connection before sending an APDU.",
+                              back="apdu")
+            return
+        workflow = next(item for item in WORKFLOWS if item.key == "hf_14a_apdu")
+        if not self._guide_available(workflow, back="apdu"):
+            return
+        if self.terminal is not None and self.terminal.alive and not self._terminal_at_prompt():
+            self._show_output("Client busy", "Wait for the upstream pm3 prompt before sending another APDU. "
+                              "Use Console to inspect or interrupt the active command.", back="apdu")
+            return
+        self.apdu_hex = apdu_hex
+        self.apdu_command = command
+        self._run_command(command, workflow=workflow, result_screen="apdu_result")
 
     def _open_catalog(self) -> None:
         if self.catalog is not None:
@@ -918,6 +992,7 @@ class App:
             for event in self.terminal.poll():
                 changed = True
                 if event.kind == "output":
+                    self._observe_terminal_prompt(event.text)
                     capture_error = self._capture_console_output(event.text) or capture_error
                     if self.key_activity_tracking:
                         self.key_activity.feed(event.text)
@@ -939,6 +1014,9 @@ class App:
                             self.console_scroll = min(len(self.terminal_screen.history), self.console_scroll + moved)
                 elif event.kind == "exit":
                     self.terminal_port = None
+                    self._terminal_pending_command = False
+                    self._terminal_pending_output = ""
+                    self._terminal_pending_echo = ""
                     self.tag_notebook.flush()
                     if self.field_session is not None:
                         self.field_session.mark_unknown()
@@ -1006,6 +1084,28 @@ class App:
             return
         if self.screen == "console":
             self._handle_console(key)
+            return
+        if self.screen == "apdu_result":
+            if key == "ESC":
+                self.field_session = None
+                self.field_expected_tag = None
+                self._screen("console")
+            elif key == "CTRL_C" and self.terminal is not None and self.terminal.alive:
+                self.terminal.interrupt()
+            elif key.char.lower() == "s":
+                self._save_field_session("apdu_result")
+            elif key == "ENTER":
+                self.field_session = None
+                self.field_expected_tag = None
+                self._screen("apdu")
+            elif key == "UP":
+                self.scroll = max(0, self.scroll - 1)
+            elif key == "DOWN":
+                self.scroll += 1
+            elif key == "PAGEUP":
+                self.scroll = max(0, self.scroll - 8)
+            elif key == "PAGEDOWN":
+                self.scroll += 8
             return
         if self.screen == "key_activity":
             snapshot = self.key_activity.snapshot()
@@ -1124,15 +1224,68 @@ class App:
             return
         if self.screen == "saved_file_detail":
             if key == "ESC":
+                self.classic_dump = None
                 files = self._saved_files()
                 index = files.index(self.saved_file_path) if self.saved_file_path in files else 0
                 self._screen("saved_files", index)
+            elif key.char.lower() == "i" and self.saved_file_path is not None:
+                self._inspect_saved_classic(self.saved_file_path)
             elif key.char.lower() == "x" and self.saved_file_path is not None:
                 self._export_saved_file(self.saved_file_path)
             elif key == "UP":
                 self.scroll = max(0, self.scroll - 1)
             elif key == "DOWN":
                 self.scroll += 1
+            return
+        if self.screen == "classic_sectors":
+            dump = self.classic_dump
+            if dump is None:
+                self._screen("saved_file_detail")
+                return
+            nav = navigation(key)
+            if key == "ESC":
+                self.classic_dump = None
+                self._screen("saved_file_detail")
+            elif nav == "UP":
+                self.classic_sector_index = max(0, self.classic_sector_index - 1)
+            elif nav == "DOWN":
+                self.classic_sector_index = min(len(dump.sectors) - 1, self.classic_sector_index + 1)
+            elif nav.name in {"LEFT", "PAGEUP"}:
+                self.classic_sector_index = max(0, self.classic_sector_index - 5)
+            elif nav.name in {"RIGHT", "PAGEDOWN"}:
+                self.classic_sector_index = min(len(dump.sectors) - 1, self.classic_sector_index + 5)
+            elif nav == "ENTER":
+                self.classic_block_index = 0
+                self._screen("classic_block")
+            return
+        if self.screen == "classic_block":
+            dump = self.classic_dump
+            if dump is None:
+                self._screen("saved_file_detail")
+                return
+            nav = navigation(key)
+            if key == "ESC":
+                self._screen("classic_sectors")
+            elif nav.name in {"LEFT", "PAGEUP"}:
+                self.classic_sector_index = max(0, self.classic_sector_index - 1)
+                self.classic_block_index = min(self.classic_block_index,
+                                               len(dump.sectors[self.classic_sector_index].blocks) - 1)
+            elif nav.name in {"RIGHT", "PAGEDOWN"}:
+                self.classic_sector_index = min(len(dump.sectors) - 1, self.classic_sector_index + 1)
+                self.classic_block_index = min(self.classic_block_index,
+                                               len(dump.sectors[self.classic_sector_index].blocks) - 1)
+            elif nav == "UP":
+                if self.classic_block_index:
+                    self.classic_block_index -= 1
+                elif self.classic_sector_index:
+                    self.classic_sector_index -= 1
+                    self.classic_block_index = len(dump.sectors[self.classic_sector_index].blocks) - 1
+            elif nav == "DOWN":
+                if self.classic_block_index < len(dump.sectors[self.classic_sector_index].blocks) - 1:
+                    self.classic_block_index += 1
+                elif self.classic_sector_index < len(dump.sectors) - 1:
+                    self.classic_sector_index += 1
+                    self.classic_block_index = 0
             return
         if self.screen == "tag_verify_confirm":
             if key == "ESC":
@@ -1261,6 +1414,8 @@ class App:
                     self._screen("key_workflows")
                 elif item == "Field workflows":
                     self._screen("workflow_categories", self.workflow_category_index)
+                elif item == "APDU explorer":
+                    self._screen("apdu")
                 elif item == "Tag notebook":
                     self.tag_return_screen = "home"
                     self._screen("tags")
@@ -1293,6 +1448,37 @@ class App:
                                           "The upstream client continues its normal session logging.", back="home")
                 else:
                     self._screen("themes", next((i for i, value in enumerate(THEMES) if value.key == self.theme.key), 0))
+        elif self.screen == "apdu":
+            if key == "ESC":
+                self._screen("home")
+            elif key.char.lower() == "t":
+                self._screen("apdu_templates", self.apdu_template_index)
+            elif key == "ENTER":
+                self.entry, self.entry_kind = self.apdu_hex, "apdu"
+                self._screen("entry_apdu")
+        elif self.screen == "apdu_templates":
+            nav = navigation(key)
+            if key == "ESC":
+                self._screen("apdu")
+            elif nav == "UP":
+                self.apdu_template_index = max(0, self.apdu_template_index - 1)
+            elif nav == "DOWN":
+                self.apdu_template_index = min(len(APDU_TEMPLATES) - 1,
+                                               self.apdu_template_index + 1)
+            elif nav.name in {"LEFT", "PAGEUP"}:
+                self.apdu_template_index = max(0, self.apdu_template_index - 5)
+            elif nav.name in {"RIGHT", "PAGEDOWN"}:
+                self.apdu_template_index = min(len(APDU_TEMPLATES) - 1,
+                                               self.apdu_template_index + 5)
+            elif nav == "ENTER":
+                self._screen("apdu_template_detail")
+        elif self.screen == "apdu_template_detail":
+            if key == "ESC":
+                self._screen("apdu_templates", self.apdu_template_index)
+            elif key == "ENTER":
+                self.entry = APDU_TEMPLATES[self.apdu_template_index].apdu_hex
+                self.entry_kind = "apdu"
+                self._screen("entry_apdu")
         elif self.screen == "devices":
             options = self._device_options()
             if key == "ESC":
@@ -1695,7 +1881,14 @@ class App:
         elif key == "BACKSPACE":
             self.terminal.send("\x7f")
         elif key == "ENTER":
-            self.terminal.send("\r")
+            self._terminal_command_sent()
+            try:
+                self.terminal.send("\r")
+            except Exception:
+                self._terminal_pending_command = False
+                self._terminal_pending_output = ""
+                self._terminal_pending_echo = ""
+                raise
         elif key in {"LEFT", "RIGHT"}:
             sequence = {"RIGHT": "C", "LEFT": "D"}[key.name]
             self.terminal.send("\x1b[" + sequence)
@@ -1722,7 +1915,8 @@ class App:
         if key == "ESC":
             target = {"search": "catalog", "pin": "devices", "bwm_passkey": "devices",
                       "endpoint": "devices", "command": self.entry_back,
-                      "workflow_command": self.workflow_return_screen}.get(self.entry_kind, "home")
+                      "workflow_command": self.workflow_return_screen,
+                      "apdu": "apdu"}.get(self.entry_kind, "home")
             self._screen(target)
         elif key == "BACKSPACE":
             self.entry = self.entry[:-1]
@@ -1757,6 +1951,8 @@ class App:
                     self._task("pair", lambda: pair_blueshark(address, value))
             elif self.entry_kind == "command" and value:
                 self._run_command(value)
+            elif self.entry_kind == "apdu":
+                self._run_apdu(value)
             elif self.entry_kind == "workflow_command" and self.selected_workflow is not None:
                 workflow = self.selected_workflow
                 try:
@@ -1777,7 +1973,8 @@ class App:
                     self.screen = "workflow_confirm"
                 else:
                     self._run_command(command, workflow=workflow)
-        elif (key.char and (self.entry_kind == "command" or len(self.entry) < 512)
+        elif (key.char and (self.entry_kind == "command" or
+                            len(self.entry) < (MAX_APDU_BYTES * 3 if self.entry_kind == "apdu" else 512))
               and ord(key.char[0]) >= 32):
             self.entry += key.char
 
@@ -1798,6 +1995,17 @@ class App:
 
     def _saved_files(self) -> list[Path]:
         return list_saved_files(self._saved_file_dirs())
+
+    def _inspect_saved_classic(self, source: Path) -> None:
+        try:
+            dump = inspect_classic_file(source, allowed_directories=self._saved_file_dirs())
+        except (OSError, ValueError) as exc:
+            self._show_output("Inspect unavailable", str(exc), back="saved_file_detail")
+            return
+        self.classic_dump = dump
+        self.classic_sector_index = 0
+        self.classic_block_index = 0
+        self._screen("classic_sectors")
 
     def _export_tag_record(self, record: TagRecord) -> None:
         try:
@@ -1925,6 +2133,46 @@ class App:
                        else item for item in MENU]
             self._list(draw, choices, self.menu_index, top=30, row_height=19, visible=6)
             self._footer(draw, "Up/Down  Enter  Esc exit")
+        elif self.screen == "apdu":
+            self._title(draw, "APDU explorer")
+            lines = ["ISO14443-4 · one command at a time",
+                     "RRG selects the card for each APDU.",
+                     "Enter hex or press T for examples.",
+                     "Selected: " + (self.active.label if self.active else "no Proxmark")]
+            if self.apdu_hex:
+                lines.append("Last: " + self.apdu_hex)
+            self._text_lines(draw, _wrap(draw, "\n".join(lines), 300), top=48, visible=8)
+            self._footer(draw, "Enter type  T examples  Esc home")
+        elif self.screen == "apdu_templates":
+            self._title(draw, "APDU examples")
+            self._list(draw, [item.name for item in APDU_TEMPLATES],
+                       self.apdu_template_index, top=47, row_height=20,
+                       visible=5, page_aligned=True)
+            self._footer(draw, "Left/Right page  Enter inspect")
+        elif self.screen == "apdu_template_detail":
+            item = APDU_TEMPLATES[self.apdu_template_index]
+            self._title(draw, item.name)
+            detail = (f"APDU: {item.apdu_hex}\n{item.description}\n\n"
+                      "This sends one command. Some examples need application context "
+                      "and may fail in single-command mode. Review and edit before sending.")
+            self._text_lines(draw, _wrap(draw, detail, 300), top=47, visible=8)
+            self._footer(draw, "Enter edit hex  Esc examples")
+        elif self.screen == "apdu_result":
+            self._title(draw, "APDU response")
+            snapshot = (self.field_session.snapshot() if self.field_session is not None
+                        and self.field_session.command == self.apdu_command else None)
+            response = parse_apdu_response(snapshot.raw_text) if snapshot is not None else None
+            lines = ["Request: " + self.apdu_hex]
+            if response is None:
+                lines.append("Waiting for an explicit upstream response")
+            else:
+                lines.extend(("Status: " + response.status_word +
+                              (" · " + response.status_description if response.status_description else ""),
+                              "Response: " + response.response_hex))
+            lines.extend(("", "Raw upstream output:"))
+            lines.extend(snapshot.lines if snapshot is not None else ("No output yet",))
+            self._text_lines(draw, _wrap(draw, "\n".join(lines), 300), top=47, visible=8)
+            self._footer(draw, "Enter another  S save  Esc raw")
         elif self.screen == "devices":
             self._title(draw, "Connections")
             self._list(draw, self._device_options(), self.row_index, top=47, row_height=20, visible=5)
@@ -2075,7 +2323,31 @@ class App:
                 except OSError as exc:
                     details = f"File unavailable: {exc}"
                 self._text_lines(draw, _wrap(draw, details, 300), top=48, visible=8)
-            self._footer(draw, "X export exact file  Esc back")
+            self._footer(draw, "I inspect Classic  X export  Esc back")
+        elif self.screen == "classic_sectors":
+            dump = self.classic_dump
+            if dump is not None:
+                self._title(draw, f"Classic {dump.candidate_layout} candidate")
+                labels = [f"Sector {sector.number:02d} · blocks {sector.first_block}-{sector.trailer.number}"
+                          for sector in dump.sectors]
+                self._list(draw, labels, self.classic_sector_index, top=47,
+                           row_height=20, visible=5, page_aligned=True)
+                self._footer(draw, "Left/Right page  Enter blocks")
+        elif self.screen == "classic_block":
+            dump = self.classic_dump
+            if dump is not None:
+                sector = dump.sectors[self.classic_sector_index]
+                block = sector.blocks[self.classic_block_index]
+                self._title(draw, f"Sector {sector.number:02d} · block {block.number}")
+                half = block.data[:8].hex(" ").upper(), block.data[8:].hex(" ").upper()
+                lines = [f"{dump.candidate_layout} candidate · offset {block.offset}",
+                         "Trailer bytes" if block.is_trailer else "Data bytes",
+                         half[0], half[1],
+                         "ASCII hidden for trailer" if block.is_trailer else
+                         "ASCII: " + (block.ascii_preview or ""),
+                         "Layout from file length only"]
+                self._text_lines(draw, lines, top=48, visible=8)
+                self._footer(draw, "Up/Down block  Left/Right sector")
         elif self.screen == "quick":
             self._title(draw, "Quick actions")
             self._list(draw, [label for label, _ in QUICK], self.row_index, top=47, row_height=20, visible=5)
@@ -2159,12 +2431,13 @@ class App:
         elif self.screen.startswith("entry_"):
             title = {"search": "Search commands", "endpoint": "Add endpoint", "pin": "BlueShark PIN",
                      "bwm_passkey": "BWM BLE passkey", "command": "Exact command",
-                     "workflow_command": "Workflow command"}.get(self.entry_kind, "Input")
+                     "workflow_command": "Workflow command", "apdu": "APDU hex"}.get(self.entry_kind, "Input")
             self._title(draw, title)
             hint = {"endpoint": "bt:MAC · ble:MAC · tcp:IP:PORT", "pin": "Default PIN: 1234",
                     "bwm_passkey": "Six digits; factory key: 123456",
                     "command": "Edit arguments, then Enter",
-                    "workflow_command": "Fill required value, then Enter"}.get(self.entry_kind, "")
+                    "workflow_command": "Fill required value, then Enter",
+                    "apdu": "Hex bytes only · selects card · RF off after"}.get(self.entry_kind, "")
             draw.text((8, 50), _fit(draw, hint, 303, SMALL), font=SMALL, fill=t.muted)
             draw.rounded_rectangle((5, 68, 315, 135), radius=4, fill=t.panel)
             lines = _wrap(draw, self.entry + "▌", 295, FONT)

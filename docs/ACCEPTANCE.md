@@ -15,8 +15,8 @@ verified. Do not publish an AppStore package on host evidence alone.
 - [ ] On the stock Cardputer Zero, record `cat /etc/os-release`,
   `dpkg --print-architecture`, `python3 --version`, and `df -h /`.
   Copy the package and its `.sha256` file to the device and run
-  `sha256sum -c pm0_0.1.15_arm64.deb.sha256` before installation.
-  Run `sudo apt install --simulate --no-remove ./pm0_0.1.15_arm64.deb`; confirm that its
+  `sha256sum -c pm0_0.1.16_arm64.deb.sha256` before installation.
+  Run `sudo apt install --simulate --no-remove ./pm0_0.1.16_arm64.deb`; confirm that its
   dependencies resolve and that no unrelated packages would be removed. Save
   the output. CI simulates installation on Debian Trixie ARM64, which does not
   prove resolution on the device's exact stock image.
@@ -75,6 +75,15 @@ verified. Do not publish an AppStore package on host evidence alone.
   selects the card with `-s` and drops the RF field afterward; reject a guided
   `-k` command that would leave the field active. Compare the complete response
   and status words with the raw upstream console.
+- [ ] In APDU explorer, enter a permitted command APDU, including spaced hex.
+  Browse all 11 named examples with the Cardputer keys, inspect one, and
+  confirm it pre-fills an editable command without sending anything.
+  Verify the selected client receives exactly one `hf 14a apdu --select -d`
+  command, that an explicit upstream `<<<` response is needed before PM0 shows
+  a status word, and that the result agrees with the raw console. Reject odd
+  digits, nonhex input, and a second submission while the first command is
+  active. Confirm the RF field is off after the command and after interrupting
+  it; an automated multi-command scan is not part of this acceptance step.
 - [ ] With no Proxmark selected, use the guides for `trace list`, `data save`,
   and `trace save -1 -f NAME`; confirm other device-dependent guides stay
   blocked. Switch to an older verified client bundle and confirm a guide
@@ -96,6 +105,12 @@ verified. Do not publish an AppStore package on host evidence alone.
   upstream binary dump with X, compare every copied byte to its source, and
   check its SHA-256 sidecar. Confirm the browser ignores symlinks and does not
   alter the source. Do not treat either export as a Flipper `.nfc` conversion.
+- [ ] From Saved cards, press I on an exact 1024-byte raw `.bin` file and an
+  exact 4096-byte raw `.bin` file. Compare sector numbers, block numbers,
+  offsets, hex bytes, and literal data-block ASCII with the original bytes;
+  ensure trailer key bytes are not rendered as ASCII. Check the final sector
+  of both layouts, reject truncated and oversized files, and confirm the
+  viewer needs no Proxmark connection and never changes the source file.
 - [ ] Before any LF or HF tag write or active reader test, confirm missing or
   malformed input is rejected and Esc cancels without sending a command. On
   a sacrificial writable tag and isolated test reader, exercise the explicit
