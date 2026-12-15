@@ -15,8 +15,8 @@ verified. Do not publish an AppStore package on host evidence alone.
 - [ ] On the stock Cardputer Zero, record `cat /etc/os-release`,
   `dpkg --print-architecture`, `python3 --version`, and `df -h /`.
   Copy the package and its `.sha256` file to the device and run
-  `sha256sum -c pm0_0.1.20_arm64.deb.sha256` before installation.
-  Run `sudo apt install --simulate --no-remove ./pm0_0.1.20_arm64.deb`; confirm that its
+  `sha256sum -c pm0_0.1.21_arm64.deb.sha256` before installation.
+  Run `sudo apt install --simulate --no-remove ./pm0_0.1.21_arm64.deb`; confirm that its
   dependencies resolve and that no unrelated packages would be removed. Save
   the output. CI simulates installation on Debian Trixie ARM64, which does not
   prove resolution on the device's exact stock image.
@@ -33,6 +33,10 @@ verified. Do not publish an AppStore package on host evidence alone.
   with Fn+Left/Right, can search its first and last entries, and opens complete
   help. Confirm scripts from `luascripts`,
   `cmdscripts`, and `pyscripts` are indexed when built with Python support.
+  For the tested `c2bde38b3087` master bundle, compare its 1,141 exact
+  executable command paths and 130 staged script paths with the installed
+  catalog; confirm no command lacks its full help. Recalculate these counts
+  for any newer upstream revision rather than assuming they stay fixed.
 - [ ] Start with an unrelated USB serial candidate present. Confirm PM0 stays
   offline, explicitly selecting a discovered Proxmark binds the console, and
   Connections > Use offline console returns it to offline mode.
@@ -114,6 +118,13 @@ verified. Do not publish an AppStore package on host evidence alone.
   ensure trailer key bytes are not rendered as ASCII. Check the final sector
   of both layouts, reject truncated and oversized files, and confirm the
   viewer needs no Proxmark connection and never changes the source file.
+- [ ] From Saved cards, press B on a direct raw `.bin` file containing 24–2,048
+  bytes in eight-byte blocks. Compare each block number, offset, and hex byte
+  with the original, including the last block. Confirm Left/Right pages the
+  list and the viewer works with no Proxmark connected. Reject misaligned,
+  undersized, oversized, and symlinked files; confirm no source-file change
+  or terminal command. The UI must label this an iCLASS *candidate*, without
+  claiming a successful read, decrypted data, or a credential.
 - [ ] Before any LF or HF tag write or active reader test, confirm missing or
   malformed input is rejected and Esc cancels without sending a command. On
   a sacrificial writable tag and isolated test reader, exercise the explicit
@@ -231,6 +242,23 @@ verified. Do not publish an AppStore package on host evidence alone.
 - [ ] Connect through BWM `ble:<MAC>` and run `hw version`, `hw status`, an
   HF/LF command, and a script. If Wi-Fi is configured, repeat on
   `tcp:<host>:18888` and `udp:<host>:18888`.
+- [ ] From Advanced > Connect BWM Wi-Fi, choose a PM5 USB
+  `/dev/serial/by-id` entry or direct BWM BLE link. Confirm a live identity
+  check recognizes PM5 on that selected link and, for USB, its serial and
+  enumeration stay stable before any Wi-Fi command is sent; an RDV4, offline
+  console, unrelated or reassigned USB serial device, or unsupported endpoint
+  must be refused. Enter a
+  throwaway test SSID and password, check that the password screen masks every
+  character and the confirmation screen never shows the password, then cancel
+  once without changing BWM settings. Repeat and confirm the guide runs one
+  private `--incognito` upstream client, sends the credential through stdin
+  rather than process arguments or environment, and leaves it out of PM0
+  screens, captures, session files, and upstream client logs. Check success,
+  rejection, timeout, and disconnect paths for credential leaks. A reported
+  address is only a setup result; press A to save its `tcp:` endpoint to
+  Connections or Esc to leave it unsaved. Connect to that endpoint and verify
+  `hw version`, `hw status`, and a read command over the actual Wi-Fi link.
+  Confirm a later reconnect works. Record the tested BWM firmware and network.
 - [ ] If direct `ble:<MAC>` fails, select the BWM in Connections and press B to
   start the optional upstream BLE bridge. Confirm its TCP listener binds only
   `127.0.0.1`, `hw version` and a non-writing command work through the bridge,

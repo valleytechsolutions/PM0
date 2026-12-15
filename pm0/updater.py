@@ -774,6 +774,45 @@ def _generate_lua_modules(stage: Path) -> dict[str, dict[str, str]]:
     return generated
 
 
+def _finalize_catalog(stage: Path, channel: str) -> None:
+    """Reindex the complete staged client before its files are hashed.
+
+    CI's earlier catalog describes the upstream checkout. The staged bundle
+    also contains generated Lua modules, the graphics helper, and reviewed
+    PyAmiibo files, so that earlier script inventory is incomplete. Keep the
+    original command set and require every staged script file to be indexed.
+    """
+    from .catalog import build_catalog, load_catalog
+
+    stage = Path(stage).resolve()
+    try:
+        initial = load_catalog(stage / CATALOG, stage)
+        rebuilt = build_catalog(stage / "client/proxmark3", stage)
+        original_commands = {entry.path for entry in initial.entries if entry.kind == "command"}
+        commands = [entry for entry in rebuilt.entries if entry.kind == "command"]
+        if not original_commands or {entry.path for entry in commands} != original_commands:
+            raise BundleError("Final client command catalog differs from the upstream preflight")
+        if len(commands) != len(original_commands):
+            raise BundleError("Final client command catalog contains duplicate paths")
+        if rebuilt.missing_fulltext and (channel != "stable" or len(rebuilt.missing_fulltext) > 25):
+            raise BundleError(f"Final client lacks full help for {len(rebuilt.missing_fulltext)} commands")
+        expected_scripts = {
+            path.relative_to(stage / "client" / folder).as_posix(): path.relative_to(stage).as_posix()
+            for folder, suffix in (("luascripts", ".lua"), ("cmdscripts", ".cmd"),
+                                   ("pyscripts", ".py"))
+            for path in (stage / "client" / folder).rglob("*")
+            if path.is_file() and path.suffix.lower() == suffix
+        }
+        scripts = [entry for entry in rebuilt.entries if entry.kind == "script"]
+        actual_scripts = {entry.path: entry.source_file.relative_to(stage).as_posix()
+                          for entry in scripts if entry.source_file is not None}
+        if actual_scripts != expected_scripts or len(scripts) != len(expected_scripts):
+            raise BundleError("Final script catalog differs from staged script files")
+        rebuilt.save(stage / CATALOG, stage)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        raise BundleError(f"Could not finalize staged command catalog: {exc}") from exc
+
+
 def build_bundle(source: Path, profiles: dict[str, Path], out: Path,
                  ref: releases.SourceRef, *, legacy_probe_source: Path | None = None) -> Path:
     """Assemble a CI bundle from one client checkout and isolated firmware builds."""
@@ -910,6 +949,7 @@ def build_bundle(source: Path, profiles: dict[str, Path], out: Path,
         patch = Path(__file__).resolve().parents[1] / "patches" / "guidummy_pm0.cpp"
         if not patch.is_file() or _hash_file(stage / GRAPH_BRIDGE) != _hash_file(patch):
             raise BundleError("Client checkout does not contain the reviewed PM0 graphics bridge")
+        _finalize_catalog(stage, ref.channel)
         files = {p.relative_to(stage).as_posix(): _hash_file(p)
                  for p in stage.rglob("*") if p.is_file()}
         manifest = {

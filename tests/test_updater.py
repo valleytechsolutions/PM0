@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 from pm0 import updater
+from pm0.catalog import Catalog, CommandEntry, load_catalog
 
 
 SHA = "a" * 40
@@ -79,6 +80,60 @@ def make_bundle(folder: Path, *, sha: str = SHA, catalog: bytes = b"{}",
 
 
 class UpdaterTests(unittest.TestCase):
+    def test_final_catalog_indexes_every_staged_script_before_manifest_hashing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stage = Path(temp)
+            original_files = [(stage / f"client/luascripts/base_{i:03}.lua", f"base_{i:03}.lua")
+                              for i in range(124)]
+            additions = [(stage / "client/pyscripts/_pm0_graphics.py", "_pm0_graphics.py")]
+            additions += [(stage / f"client/pyscripts/amiibo/{name}.py", f"amiibo/{name}.py")
+                          for name in ("__init__", "cli", "crypto", "keys", "ntag")]
+            files = original_files + additions
+            for path, _ in files:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("pass", encoding="utf-8")
+            command = CommandEntry("help", "Help", "help\navailable offline: yes")
+            original = Catalog((command, *(CommandEntry(name, "Script", "script run", "script", None, path)
+                                         for path, name in original_files)))
+            cached = stage / updater.CATALOG
+            original.save(cached, stage)
+            before = cached.read_bytes()
+            rebuilt = Catalog((command, *(CommandEntry(
+                name, "Script", "script run", "script", None, path)
+                for path, name in files)))
+            with mock.patch("pm0.catalog.build_catalog", return_value=rebuilt) as build:
+                updater._finalize_catalog(stage, "master")
+            build.assert_called_once_with(stage / "client/proxmark3", stage)
+            final = load_catalog(cached, stage)
+            self.assertNotEqual(before, cached.read_bytes())
+            self.assertEqual(sum(item.kind == "script" for item in original.entries), 124)
+            self.assertEqual(sum(item.kind == "script" for item in final.entries), 130)
+            self.assertEqual({item.source_file for item in final.entries if item.kind == "script"},
+                             {path for path, _ in files})
+
+            for broken, message in (
+                (Catalog(rebuilt.entries[:-1]), "script catalog differs"),
+                (Catalog((command, CommandEntry("wrong.lua", "Script", "script run",
+                                                "script", None, files[0][0]),
+                          *rebuilt.entries[2:])), "script catalog differs"),
+                (Catalog(rebuilt.entries, ("help",)), "lacks full help"),
+                (Catalog((CommandEntry("other", "Other", "other"), *rebuilt.entries[1:])),
+                 "command catalog differs"),
+            ):
+                with self.subTest(message=message), mock.patch("pm0.catalog.build_catalog",
+                                                         return_value=broken):
+                    with self.assertRaisesRegex(updater.BundleError, message):
+                        updater._finalize_catalog(stage, "master")
+
+            with mock.patch("pm0.catalog.build_catalog",
+                            return_value=Catalog(rebuilt.entries, ("help",))):
+                updater._finalize_catalog(stage, "stable")
+            self.assertEqual(load_catalog(cached, stage).missing_fulltext, ("help",))
+            with mock.patch("pm0.catalog.build_catalog",
+                            return_value=Catalog(rebuilt.entries, tuple(f"missing_{i}" for i in range(26)))):
+                with self.assertRaisesRegex(updater.BundleError, "lacks full help"):
+                    updater._finalize_catalog(stage, "stable")
+
     def test_generated_lua_provenance_must_match_the_file_inventory(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)

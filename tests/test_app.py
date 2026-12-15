@@ -13,15 +13,167 @@ from PIL import ImageDraw
 
 from pm0.app import App, FLASH_CHOICES, HEIGHT, MENU, WIDTH, load_endpoints
 from pm0.backend import BluetoothDevice, Connection
+from pm0.bwm_wifi import WifiJoinResult
 from pm0.catalog import Catalog, CommandEntry
 from pm0.connections import PairingResult
 from pm0.flash import FlashEvent
 from pm0.keys import Key
 from pm0.terminal import TerminalEvent, TerminalScreen
 from pm0.theme import THEMES, load_theme
+from pm0.workflows import WORKFLOWS
+
+PM5_USB = "/dev/serial/by-id/usb-proxmark5_test-if00"
 
 
 class AppTests(unittest.TestCase):
+    def _open_bwm_wifi_guide(self):
+        self.app.active = Connection("Proxmark 5", PM5_USB, "usb")
+        self.app.client = Path("/test/client/proxmark3")
+        self.app.selected_workflow = next(item for item in WORKFLOWS
+                                          if item.key == "bwm_wifi_join")
+        self.app.screen = "workflow_detail"
+        with patch.object(self.app, "_guide_available", return_value=True):
+            self.app.handle(Key("ENTER"))
+        self.assertEqual(self.app.screen, "entry_bwm_wifi_ssid")
+
+    def _fill_bwm_wifi_guide(self, secret="testpass123"):
+        self._open_bwm_wifi_guide()
+        self.app.entry = "My Home"
+        self.app.handle(Key("ENTER"))
+        self.assertEqual(self.app.screen, "entry_bwm_wifi_password")
+        self.app.entry = secret
+
+    def test_bwm_wifi_guide_requires_direct_selected_link(self):
+        workflow = next(item for item in WORKFLOWS if item.key == "bwm_wifi_join")
+        self.app.selected_workflow = workflow
+        self.app.screen = "workflow_detail"
+        self.app.active = None
+        self.app.handle(Key("ENTER"))
+        self.assertEqual(self.app.screen, "output")
+        self.assertIn("Choose a PM5 USB", self.app.output_text)
+        self.app.active = Connection("Bridge", "tcp:127.0.0.1:18888", "bridge")
+        self.app.screen = "workflow_detail"
+        self.app.handle(Key("ENTER"))
+        self.assertEqual(self.app.screen, "output")
+        self.assertIn("stable", self.app.output_title.lower())
+        self.app.active = Connection("Unstable USB", "/dev/ttyACM0", "usb")
+        self.app.screen = "workflow_detail"
+        self.app.handle(Key("ENTER"))
+        self.assertIn("/dev/serial/by-id", self.app.output_text)
+
+    def test_bwm_wifi_password_is_masked_and_cleared_on_cancel(self):
+        secret = "testpass123"
+        self._fill_bwm_wifi_guide(secret)
+        with patch.object(ImageDraw.ImageDraw, "text", autospec=True) as draw_text:
+            self.app.render()
+        visible = " ".join(call.args[2] for call in draw_text.call_args_list
+                           if isinstance(call.args[2], str))
+        self.assertNotIn(secret, visible)
+        self.assertIn("*" * len(secret), visible)
+        self.app.handle(Key("ESC"))
+        self.assertEqual(self.app.screen, "workflow_detail")
+        self.assertEqual(self.app.entry, "")
+        self.assertEqual(self.app.bwm_wifi_ssid, "")
+        self.assertIsNone(self.app._bwm_wifi_password)
+
+    def test_bwm_wifi_confirmation_and_dispatch_never_use_console_log_paths(self):
+        secret = "testpass123"
+        self._fill_bwm_wifi_guide(secret)
+        self.app.handle(Key("ENTER"))
+        self.assertEqual(self.app.screen, "bwm_wifi_confirm")
+        self.assertNotIn(secret, self.app.output_text)
+        self.assertNotIn(secret, repr(self.app.output_lines))
+        self.assertEqual(self.app.entry, "")
+        with patch.object(self.app, "_run_command") as normal_command, \
+             patch.object(self.app, "_task") as task:
+            self.app.handle(Key("ENTER"))
+        normal_command.assert_not_called()
+        self.assertEqual(task.call_args.args[0], "bwm_wifi_join")
+        self.assertIsNone(self.app._bwm_wifi_password)
+        self.assertEqual(self.app.bwm_wifi_ssid, "")
+        self.assertNotIn(secret, self.app.output_text)
+        self.assertNotIn(secret, repr(self.app.tag_notebook.records))
+        self.assertNotIn(secret, self.app._terminal_pending_echo)
+        action = task.call_args.args[1]
+        evidence = SimpleNamespace(model="pm5", port=PM5_USB,
+                                   usb_serial="PM5-123", usb_generation="1-2:7")
+        with patch("pm0.flash.probe_device", return_value=evidence) as probe, \
+             patch("pm0.app.probe_usb_identity", return_value=SimpleNamespace(serial="PM5-123")), \
+             patch("pm0.flash.usb_enumeration_generation", return_value="1-2:7"), \
+             patch("pm0.app.run_bwm_wifi_join", return_value=WifiJoinResult(True, "tcp:192.168.1.77:18888", "BWM Wi-Fi connected")) as join:
+            result = action()
+        probe.assert_called_once()
+        join.assert_called_once()
+        self.assertEqual(result.endpoint, "tcp:192.168.1.77:18888")
+
+    def test_bwm_wifi_rejects_other_device_before_private_command(self):
+        self._fill_bwm_wifi_guide()
+        self.app.handle(Key("ENTER"))
+        with patch.object(self.app, "_task") as task:
+            self.app.handle(Key("ENTER"))
+        with patch("pm0.flash.probe_device", return_value=SimpleNamespace(model="rdv4", port=PM5_USB)), \
+             patch("pm0.app.run_bwm_wifi_join") as join:
+            result = task.call_args.args[1]()
+        join.assert_not_called()
+        self.assertFalse(result.joined)
+
+    def test_bwm_wifi_rejects_usb_identity_change_before_password(self):
+        self._fill_bwm_wifi_guide()
+        self.app.handle(Key("ENTER"))
+        with patch.object(self.app, "_task") as task:
+            self.app.handle(Key("ENTER"))
+        evidence = SimpleNamespace(model="pm5", port=PM5_USB,
+                                   usb_serial="PM5-123", usb_generation="1-2:7")
+        with patch("pm0.flash.probe_device", return_value=evidence), \
+             patch("pm0.app.probe_usb_identity", return_value=SimpleNamespace(serial="OTHER")), \
+             patch("pm0.flash.usb_enumeration_generation", return_value="1-2:8"), \
+             patch("pm0.app.run_bwm_wifi_join") as join:
+            result = task.call_args.args[1]()
+        join.assert_not_called()
+        self.assertFalse(result.joined)
+        self.assertNotIn("testpass123", repr(result))
+
+    def test_bwm_wifi_close_cancels_pending_private_client(self):
+        self._fill_bwm_wifi_guide()
+        self.app.handle(Key("ENTER"))
+        with patch.object(self.app, "_task") as task:
+            self.app.handle(Key("ENTER"))
+        guard = self.app._bwm_wifi_guard
+        self.assertIsNotNone(guard)
+        self.app.close()
+        self.assertTrue(guard.cancelled)
+        self.assertIsNone(self.app._bwm_wifi_guard)
+        with patch("pm0.flash.probe_device") as probe, \
+             patch("pm0.app.run_bwm_wifi_join") as join:
+            result = task.call_args.args[1]()
+        probe.assert_not_called()
+        join.assert_not_called()
+        self.assertFalse(result.joined)
+
+    def test_bwm_wifi_errors_are_fixed_and_endpoint_saves_only_after_success(self):
+        secret = "testpass123"
+        self._fill_bwm_wifi_guide(secret)
+        self.app.handle(Key("ENTER"))
+        with patch.object(self.app, "_task") as task:
+            self.app.handle(Key("ENTER"))
+        with patch("pm0.flash.probe_device", side_effect=RuntimeError("echo --pwd " + secret)):
+            result = task.call_args.args[1]()
+        self.assertNotIn(secret, repr(result))
+        self.app.results.put(("bwm_wifi_join", result, None))
+        self.app.tick()
+        self.assertNotIn(secret, self.app.output_text)
+        self.assertIsNone(self.app.bwm_wifi_endpoint)
+        self.app.handle(Key("A", "a"))
+        self.assertNotIn("tcp:192.168.1.77:18888", self.app.endpoints)
+        self.app.results.put(("bwm_wifi_join", None, "echo --pwd " + secret))
+        self.app.tick()
+        self.assertNotIn(secret, self.app.output_text)
+        self.app.results.put(("bwm_wifi_join", WifiJoinResult(True, "tcp:192.168.1.77:18888", "ok"), None))
+        self.app.tick()
+        self.assertEqual(self.app.screen, "bwm_wifi_result")
+        self.app.handle(Key("A", "a"))
+        self.assertIn("tcp:192.168.1.77:18888", self.app.endpoints)
+
     def test_catalog_search_keeps_every_matching_command_selectable(self):
         self.app.catalog = Catalog(tuple(
             CommandEntry(f"hf test {index:04d}", "Test", "usage: hf test")
@@ -57,6 +209,44 @@ class AppTests(unittest.TestCase):
                 visible_text = [call.args[2] for call in draw_text.call_args_list
                                 if isinstance(call.args[2], str)]
                 self.assertIn(expected, visible_text)
+
+    def test_catalog_library_helper_shows_help_without_run_action(self):
+        self.app.screen = "catalog_detail"
+        self.app.selected_command = CommandEntry(
+            "amiibo/__init__.py", "Bundled library",
+            "Library only: imported by other scripts; no direct run action.",
+            kind="script",
+        )
+        with patch.object(ImageDraw.ImageDraw, "text", autospec=True) as draw_text:
+            self.app.render()
+        visible_text = [call.args[2] for call in draw_text.call_args_list
+                        if isinstance(call.args[2], str)]
+        self.assertTrue(any("Library only" in line for line in visible_text))
+        with patch.object(self.app, "_run_command") as run_command:
+            self.app.handle(Key("ENTER"))
+        run_command.assert_not_called()
+        self.assertEqual(self.app.screen, "catalog_detail")
+        self.assertIsNone(self.app.terminal)
+
+    def test_catalog_bwm_wifi_command_opens_masked_guide(self):
+        self.app.active = Connection("Proxmark 5", PM5_USB, "usb")
+        self.app.client = Path("/test/client/proxmark3")
+        self.app.selected_command = CommandEntry(
+            "pm5 bwm wifi on", "Set BWM Wi-Fi", "usage: pm5 bwm wifi on"
+        )
+        self.app.screen = "catalog_detail"
+        with patch.object(ImageDraw.ImageDraw, "text", autospec=True) as draw_text:
+            self.app.render()
+        visible_text = [call.args[2] for call in draw_text.call_args_list
+                        if isinstance(call.args[2], str)]
+        self.assertTrue(any("Enter masked setup" in line for line in visible_text))
+        with patch.object(self.app, "_guide_available", return_value=True), \
+             patch.object(self.app, "_run_command") as run_command:
+            self.app.handle(Key("ENTER"))
+        run_command.assert_not_called()
+        self.assertEqual(self.app.selected_workflow.key, "bwm_wifi_join")
+        self.assertEqual(self.app.screen, "entry_bwm_wifi_ssid")
+        self.assertIsNone(self.app.terminal)
 
     def test_catalog_pages_through_all_entries_and_keeps_selection(self):
         self.app.catalog_entries = [

@@ -225,6 +225,9 @@ WORKFLOWS: tuple[Workflow, ...] = (
     Workflow("bwm_wifi_status", "Inspect BWM Wi-Fi", "pm5 bwm wifi status", "pm5 bwm wifi status",
              "Show the Proxmark 5 BWM Wi-Fi state, IP address, and modem sleep setting.",
              "read", "Connect to a PM5 with BWM over USB or an available radio link.", "Advanced"),
+    Workflow("bwm_wifi_join", "Connect BWM Wi-Fi", "pm5 bwm wifi on", "pm5 bwm wifi on",
+             "Join a Wi-Fi network from the Proxmark 5 BWM over an existing USB or BLE link.",
+             "write", "Enter the network and password in PM0's masked guide. Default: TCP port 18888.", "Advanced"),
     Workflow("bwm_setcap", "Set BWM battery capacity", "pm5 bwm setcap", "pm5 bwm setcap --cap ",
              "Program the BWM fuel gauge for a replacement cell. This disrupts its learning cycle.",
              "write", "Enter the battery design capacity in mAh after --cap; run once after a battery change.", "Advanced"),
@@ -310,6 +313,8 @@ def validate_workflow_command(workflow: Workflow, line: str) -> str:
     command path, one-command shape, and values essential to a writing or
     emulation action; the upstream parser validates every other argument.
     """
+    if workflow.key == "bwm_wifi_join":
+        raise ValueError("Use the masked BWM Wi-Fi guide for network credentials.")
     if not isinstance(line, str):
         raise ValueError("Enter a Proxmark command.")
     command = line.strip()

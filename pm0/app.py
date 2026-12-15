@@ -19,7 +19,9 @@ from .apdu import MAX_APDU_BYTES, build_apdu_commands, normalize_apdu_hex, parse
 from .apdu_templates import APDU_TEMPLATES
 from .backend import Connection, discover_usb, find_client, probe_usb_identity, usb_access, validate_endpoint
 from .ble_bridge import BwmBridge
+from .bwm_wifi import WifiJoinResult, WifiProcessGuard, run_bwm_wifi_join, validate_bwm_wifi_settings
 from .classic_dump import ClassicDump, inspect_classic_file
+from .iclass_dump import IclassDump, inspect_iclass_file
 from .connections import bluetooth_connection_choices, pair_blueshark, pair_bwm, scan_bluetooth
 from .field_session import FieldSession
 from .key_activity import KeyActivity, KeyActivitySnapshot
@@ -202,6 +204,10 @@ class App:
         self.entry = ""
         self.entry_kind = ""
         self.entry_back = "catalog_detail"
+        self.bwm_wifi_ssid = ""
+        self._bwm_wifi_password: str | None = None
+        self.bwm_wifi_endpoint: str | None = None
+        self._bwm_wifi_guard: WifiProcessGuard | None = None
         self.pending_pair_address = None
         self.bridge: BwmBridge | None = None
         self.catalog = None
@@ -249,6 +255,8 @@ class App:
         self.classic_dump: ClassicDump | None = None
         self.classic_sector_index = 0
         self.classic_block_index = 0
+        self.iclass_dump: IclassDump | None = None
+        self.iclass_block_index = 0
         self.verify_return_screen = "tag_detail"
         self.flash_plan = None
         self.pending_flash_choice = None
@@ -307,18 +315,22 @@ class App:
         self.active = next((item for item in self.connections if item.port == previous), None)
 
     def _screen(self, name: str, index: int = 0) -> None:
+        if (self.screen in {"entry_bwm_wifi_ssid", "entry_bwm_wifi_password", "bwm_wifi_confirm"}
+                and name not in {"entry_bwm_wifi_ssid", "entry_bwm_wifi_password", "bwm_wifi_confirm"}):
+            self._clear_bwm_wifi_input()
         self.screen = name
         self.row_index = index
         self.scroll = 0
         if name == "console":
             self.console_scroll = 0
 
-    def _show_output(self, title: str, body: str, *, back: str = "home") -> None:
+    def _show_output(self, title: str, body: str, *, back: str = "home",
+                     screen: str = "output") -> None:
         self.previous_screen = back
         self.output_title, self.output_text = title, body
         measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
         self.output_lines = _wrap(measure, body, 300)
-        self._screen("output")
+        self._screen(screen)
 
     def _task(self, kind: str, action: Callable) -> None:
         if self.busy:
@@ -352,6 +364,10 @@ class App:
         self.key_row = 0
 
     def close(self) -> None:
+        self._clear_bwm_wifi_input()
+        if self._bwm_wifi_guard is not None:
+            self._bwm_wifi_guard.cancel()
+            self._bwm_wifi_guard = None
         self._close_terminal()
         self._stop_console_capture()
         if self.bridge is not None:
@@ -569,6 +585,89 @@ class App:
                               "Browse All commands for this version.", back=back)
             return False
         return True
+
+    def _clear_bwm_wifi_input(self) -> None:
+        if self.entry_kind in {"bwm_wifi_ssid", "bwm_wifi_password"}:
+            self.entry = ""
+            self.entry_kind = ""
+        self.bwm_wifi_ssid = ""
+        self._bwm_wifi_password = None
+
+    def _begin_bwm_wifi_guide(self) -> None:
+        if self.busy or self.flash_session is not None:
+            self._show_output("Client busy", "Finish the current operation before changing BWM Wi-Fi.",
+                              back="workflow_detail")
+            return
+        if self.active is None:
+            self._show_output("Select a Proxmark", "Choose a PM5 USB or direct BWM BLE connection first.",
+                              back="workflow_detail")
+            return
+        selected = self.active.port
+        if not (selected.startswith("/dev/serial/by-id/") or selected.startswith("ble:")):
+            self._show_output("Use a stable link", "Choose the PM5 USB entry under /dev/serial/by-id or its direct BWM BLE address for Wi-Fi setup.",
+                              back="workflow_detail")
+            return
+        if self.selected_workflow is None or not self._guide_available(self.selected_workflow,
+                                                                        back="workflow_detail"):
+            return
+        self._clear_bwm_wifi_input()
+        self.bwm_wifi_endpoint = None
+        self.entry = ""
+        self.entry_kind = "bwm_wifi_ssid"
+        self._screen("entry_bwm_wifi_ssid")
+
+    def _connect_bwm_wifi(self) -> None:
+        selected = self.active.port if self.active is not None else None
+        client = Path(self.client) if self.client else None
+        ssid, password = self.bwm_wifi_ssid, self._bwm_wifi_password
+        self._clear_bwm_wifi_input()
+        if self.busy or self.flash_session is not None or selected is None or client is None:
+            self._show_output("Wi-Fi setup blocked", "Choose a PM5 USB or direct BWM BLE connection and try again.",
+                              back="workflow_detail")
+            return
+        if not (selected.startswith("/dev/serial/by-id/") or selected.startswith("ble:")):
+            self._show_output("Wi-Fi setup blocked", "Choose the PM5 USB entry under /dev/serial/by-id or direct BWM BLE.",
+                              back="workflow_detail")
+            return
+        try:
+            self._close_terminal()
+        except (OSError, RuntimeError):
+            self._show_output("Wi-Fi setup blocked", "Could not release the current Proxmark session.",
+                              back="workflow_detail")
+            return
+        self._show_output("Connecting BWM Wi-Fi", "Checking the live PM5 identity, then joining the network. This can take a minute.",
+                          back="workflow_detail")
+        guard = WifiProcessGuard()
+        self._bwm_wifi_guard = guard
+
+        def action() -> WifiJoinResult:
+            try:
+                from .flash import probe_device, usb_enumeration_generation
+
+                if guard.cancelled:
+                    return WifiJoinResult(False, None, "BWM Wi-Fi setup was cancelled")
+                evidence = probe_device(client, selected)
+                if guard.cancelled:
+                    return WifiJoinResult(False, None, "BWM Wi-Fi setup was cancelled")
+                if evidence.model != "pm5" or evidence.port != selected:
+                    return WifiJoinResult(False, None, "The selected link did not identify a Proxmark 5; Wi-Fi was not changed")
+                if selected.startswith("/dev/"):
+                    current_usb = probe_usb_identity(selected)
+                    current_generation = usb_enumeration_generation(selected)
+                    if (not evidence.usb_serial or not evidence.usb_generation
+                            or current_usb.serial != evidence.usb_serial
+                            or current_generation != evidence.usb_generation):
+                        return WifiJoinResult(False, None, "The PM5 USB identity changed; Wi-Fi was not changed")
+                if guard.cancelled:
+                    return WifiJoinResult(False, None, "BWM Wi-Fi setup was cancelled")
+                return run_bwm_wifi_join(client, selected, ssid=ssid, password=password,
+                                         guard=guard)
+            except Exception:
+                # Neither a probe exception nor upstream output is safe to
+                # show alongside a credential-bearing command.
+                return WifiJoinResult(False, None, "BWM Wi-Fi setup was blocked or failed; check the selected link and Wi-Fi status")
+
+        self._task("bwm_wifi_join", action)
 
     @staticmethod
     def _guide_works_offline(workflow: Workflow, command: str) -> bool:
@@ -825,6 +924,15 @@ class App:
                 self.busy = False
                 changed = True
                 if error:
+                    if kind == "bwm_wifi_join":
+                        if self._bwm_wifi_guard is not None:
+                            self._bwm_wifi_guard.cancel()
+                            self._bwm_wifi_guard = None
+                        self._clear_bwm_wifi_input()
+                        self.bwm_wifi_endpoint = None
+                        self._show_output("BWM Wi-Fi unavailable", "The private Wi-Fi action did not finish. Check the PM5 link and Wi-Fi status before retrying.",
+                                          back="workflow_detail")
+                        continue
                     if kind == "bridge_start":
                         self._stop_bridge()
                     if kind == "flash_start_confirmed":
@@ -841,6 +949,21 @@ class App:
                     self.catalog = value
                     self._apply_catalog_query()
                     self._screen("catalog")
+                elif kind == "bwm_wifi_join":
+                    self._bwm_wifi_guard = None
+                    self._clear_bwm_wifi_input()
+                    if isinstance(value, WifiJoinResult) and value.joined and value.endpoint:
+                        self.bwm_wifi_endpoint = value.endpoint
+                        self._show_output("BWM Wi-Fi connected",
+                                          f"The PM5 reported a Wi-Fi address. Connect at {value.endpoint}. "
+                                          "Press A to save this endpoint in Connections, or Esc to leave it unsaved.",
+                                          back="workflow_detail", screen="bwm_wifi_result")
+                    else:
+                        self.bwm_wifi_endpoint = None
+                        detail = ("The Wi-Fi action timed out. Check BWM Wi-Fi status before retrying."
+                                  if isinstance(value, WifiJoinResult) and value.timed_out else
+                                  "BWM Wi-Fi did not confirm an address. Check the PM5 link and Wi-Fi status.")
+                        self._show_output("BWM Wi-Fi not confirmed", detail, back="workflow_detail")
                 elif kind == "bluetooth":
                     self.scanned = value
                     self.refresh()
@@ -1236,11 +1359,14 @@ class App:
         if self.screen == "saved_file_detail":
             if key == "ESC":
                 self.classic_dump = None
+                self.iclass_dump = None
                 files = self._saved_files()
                 index = files.index(self.saved_file_path) if self.saved_file_path in files else 0
                 self._screen("saved_files", index)
             elif key.char.lower() == "i" and self.saved_file_path is not None:
                 self._inspect_saved_classic(self.saved_file_path)
+            elif key.char.lower() == "b" and self.saved_file_path is not None:
+                self._inspect_saved_iclass(self.saved_file_path)
             elif key.char.lower() == "x" and self.saved_file_path is not None:
                 self._export_saved_file(self.saved_file_path)
             elif key == "UP":
@@ -1297,6 +1423,43 @@ class App:
                 elif self.classic_sector_index < len(dump.sectors) - 1:
                     self.classic_sector_index += 1
                     self.classic_block_index = 0
+            return
+        if self.screen == "iclass_blocks":
+            dump = self.iclass_dump
+            if dump is None:
+                self._screen("saved_file_detail")
+                return
+            nav = navigation(key)
+            if key == "ESC":
+                self.iclass_dump = None
+                self._screen("saved_file_detail")
+            elif nav == "UP":
+                self.iclass_block_index = max(0, self.iclass_block_index - 1)
+            elif nav == "DOWN":
+                self.iclass_block_index = min(dump.block_count - 1, self.iclass_block_index + 1)
+            elif nav.name in {"LEFT", "PAGEUP"}:
+                self.iclass_block_index = max(0, self.iclass_block_index - 5)
+            elif nav.name in {"RIGHT", "PAGEDOWN"}:
+                self.iclass_block_index = min(dump.block_count - 1, self.iclass_block_index + 5)
+            elif nav == "ENTER":
+                self._screen("iclass_block")
+            return
+        if self.screen == "iclass_block":
+            dump = self.iclass_dump
+            if dump is None:
+                self._screen("saved_file_detail")
+                return
+            nav = navigation(key)
+            if key == "ESC":
+                self._screen("iclass_blocks")
+            elif nav.name in {"LEFT", "PAGEUP"}:
+                self.iclass_block_index = max(0, self.iclass_block_index - 5)
+            elif nav.name in {"RIGHT", "PAGEDOWN"}:
+                self.iclass_block_index = min(dump.block_count - 1, self.iclass_block_index + 5)
+            elif nav == "UP":
+                self.iclass_block_index = max(0, self.iclass_block_index - 1)
+            elif nav == "DOWN":
+                self.iclass_block_index = min(dump.block_count - 1, self.iclass_block_index + 1)
             return
         if self.screen == "tag_verify_confirm":
             if key == "ESC":
@@ -1573,7 +1736,18 @@ class App:
         elif self.screen == "catalog_detail":
             if key == "ESC":
                 self._screen("catalog")
-            elif key == "ENTER" and self.selected_command:
+            elif (key == "ENTER" and self.selected_command
+                  and self.selected_command.path == "pm5 bwm wifi on"
+                  and self.selected_command.kind == "command"):
+                guide = next(item for item in WORKFLOWS if item.key == "bwm_wifi_join")
+                self.selected_workflow = guide
+                self.workflow_category = "Advanced"
+                self.workflow_category_index = WORKFLOW_CATEGORIES.index("Advanced")
+                self.workflow_index = workflows_by_category("Advanced").index(guide)
+                self._screen("workflow_detail")
+                self._begin_bwm_wifi_guide()
+            elif (key == "ENTER" and self.selected_command
+                  and self.selected_command.script_execution != "library_only"):
                 self.entry, self.entry_kind = self.selected_command.command_line, "command"
                 self.entry_back = "catalog_detail"
                 self._screen("entry_command")
@@ -1641,9 +1815,41 @@ class App:
             elif key == "PAGEDOWN":
                 self.scroll += 8
             elif key == "ENTER" and self.selected_workflow is not None:
-                self.entry = self.selected_workflow.prefill
-                self.entry_kind = "workflow_command"
-                self._screen("entry_workflow_command")
+                if self.selected_workflow.key == "bwm_wifi_join":
+                    self._begin_bwm_wifi_guide()
+                else:
+                    self.entry = self.selected_workflow.prefill
+                    self.entry_kind = "workflow_command"
+                    self._screen("entry_workflow_command")
+        elif self.screen == "bwm_wifi_confirm":
+            if key == "ESC":
+                self._clear_bwm_wifi_input()
+                self._screen("workflow_detail")
+            elif key == "ENTER":
+                self._connect_bwm_wifi()
+        elif self.screen == "bwm_wifi_result":
+            if key == "ESC":
+                self.bwm_wifi_endpoint = None
+                self._screen("workflow_detail")
+            elif key.char.lower() == "a" and self.bwm_wifi_endpoint is not None:
+                endpoint = self.bwm_wifi_endpoint
+                self.bwm_wifi_endpoint = None
+                try:
+                    if endpoint not in self.endpoints:
+                        updated = [*self.endpoints, endpoint]
+                        save_endpoints(self.config, updated)
+                        self.endpoints = updated
+                except OSError:
+                    self._show_output("Endpoint not saved", "Could not save the reported Wi-Fi endpoint. It can be added later in Connections.",
+                                      back="workflow_detail")
+                    return
+                self.refresh()
+                self._show_output("BWM endpoint saved", f"Saved {endpoint} in Connections. Select it when you want to use PM5 over Wi-Fi.",
+                                  back="workflow_detail")
+            elif key == "UP":
+                self.scroll = max(0, self.scroll - 1)
+            elif key == "DOWN":
+                self.scroll += 1
         elif self.screen == "workflow_confirm":
             if key == "ESC":
                 self.pending_workflow_command = None
@@ -1925,6 +2131,10 @@ class App:
 
     def _handle_entry(self, key: Key) -> None:
         if key == "ESC":
+            if self.entry_kind in {"bwm_wifi_ssid", "bwm_wifi_password"}:
+                self._clear_bwm_wifi_input()
+                self._screen("workflow_detail")
+                return
             target = {"search": "catalog", "pin": "devices", "bwm_passkey": "devices",
                       "endpoint": "devices", "command": self.entry_back,
                       "workflow_command": self.workflow_return_screen,
@@ -1933,6 +2143,35 @@ class App:
         elif key == "BACKSPACE":
             self.entry = self.entry[:-1]
         elif key == "ENTER":
+            if self.entry_kind == "bwm_wifi_ssid":
+                ssid = self.entry
+                try:
+                    validate_bwm_wifi_settings(ssid, None)
+                except ValueError as exc:
+                    self._clear_bwm_wifi_input()
+                    self._show_output("Check network name", str(exc), back="workflow_detail")
+                    return
+                self.bwm_wifi_ssid = ssid
+                self.entry = ""
+                self.entry_kind = "bwm_wifi_password"
+                self._screen("entry_bwm_wifi_password")
+                return
+            if self.entry_kind == "bwm_wifi_password":
+                password = self.entry if self.entry else None
+                self.entry = ""
+                try:
+                    validate_bwm_wifi_settings(self.bwm_wifi_ssid, password)
+                except ValueError as exc:
+                    self._clear_bwm_wifi_input()
+                    self._show_output("Check Wi-Fi input", str(exc), back="workflow_detail")
+                    return
+                self._bwm_wifi_password = password
+                credential = "supplied; hidden" if password is not None else "none; open network"
+                self._show_output("Connect BWM Wi-Fi",
+                                  f"Network: {self.bwm_wifi_ssid}\nPassword: {credential}\nTCP port: 18888\n\n"
+                                  "Enter to check live PM5 identity and connect, or Esc to cancel.",
+                                  back="workflow_detail", screen="bwm_wifi_confirm")
+                return
             value = self.entry.strip()
             if self.entry_kind == "search":
                 self.catalog_query = value
@@ -1986,7 +2225,8 @@ class App:
                 else:
                     self._run_command(command, workflow=workflow)
         elif (key.char and (self.entry_kind == "command" or
-                            len(self.entry) < (MAX_APDU_BYTES * 3 if self.entry_kind == "apdu" else 512))
+                            len(self.entry) < (MAX_APDU_BYTES * 3 if self.entry_kind == "apdu" else
+                                               63 if self.entry_kind == "bwm_wifi_password" else 512))
               and ord(key.char[0]) >= 32):
             self.entry += key.char
 
@@ -2018,6 +2258,16 @@ class App:
         self.classic_sector_index = 0
         self.classic_block_index = 0
         self._screen("classic_sectors")
+
+    def _inspect_saved_iclass(self, source: Path) -> None:
+        try:
+            dump = inspect_iclass_file(source, allowed_directories=self._saved_file_dirs())
+        except (OSError, ValueError) as exc:
+            self._show_output("Inspect unavailable", str(exc), back="saved_file_detail")
+            return
+        self.iclass_dump = dump
+        self.iclass_block_index = 0
+        self._screen("iclass_blocks")
 
     def _export_tag_record(self, record: TagRecord) -> None:
         try:
@@ -2206,9 +2456,16 @@ class App:
                                 "Needs Proxmark connection" if item.available_offline is False else
                                 "Offline use unverified")
                 details = availability + "\n" + item.summary + "\n" + item.help_text
+                if item.kind == "command" and item.path == "pm5 bwm wifi on":
+                    details = ("Enter opens masked Wi-Fi setup. The raw upstream console echoes "
+                               "password commands.\n" + details)
             lines = _wrap(draw, details, 300)
             self._text_lines(draw, lines, top=48, visible=8)
-            self._footer(draw, "Enter edit/run  Up/Down help")
+            self._footer(draw, "Library only  Up/Down help  Esc back" if item is not None
+                         and item.script_execution == "library_only" else
+                         "Enter masked setup  Up/Down help" if item is not None
+                         and item.kind == "command" and item.path == "pm5 bwm wifi on" else
+                         "Enter edit/run  Up/Down help")
         elif self.screen == "console":
             title = f"Console ↑{self.console_scroll}" if self.console_scroll else "Interactive console"
             self._title(draw, title)
@@ -2333,7 +2590,7 @@ class App:
                 except OSError as exc:
                     details = f"File unavailable: {exc}"
                 self._text_lines(draw, _wrap(draw, details, 300), top=48, visible=8)
-            self._footer(draw, "I inspect Classic  X export  Esc back")
+            self._footer(draw, "I Classic  B iCLASS  X export")
         elif self.screen == "classic_sectors":
             dump = self.classic_dump
             if dump is not None:
@@ -2358,6 +2615,27 @@ class App:
                          "Layout from file length only"]
                 self._text_lines(draw, lines, top=48, visible=8)
                 self._footer(draw, "Up/Down block  Left/Right sector")
+        elif self.screen == "iclass_blocks":
+            dump = self.iclass_dump
+            if dump is not None:
+                self._title(draw, "iCLASS raw candidate")
+                labels = [f"Block {block.number:03d} · offset {block.offset}"
+                          for block in dump.blocks]
+                self._list(draw, labels, self.iclass_block_index, top=47,
+                           row_height=20, visible=5, page_aligned=True)
+                self._footer(draw, "Left/Right page  Enter bytes")
+        elif self.screen == "iclass_block":
+            dump = self.iclass_dump
+            if dump is not None:
+                block = dump.blocks[self.iclass_block_index]
+                self._title(draw, f"iCLASS raw · block {block.number:03d}")
+                lines = [f"Candidate · offset {block.offset}",
+                         f"{dump.byte_length} bytes · {dump.block_count} blocks",
+                         block.hex_bytes,
+                         "No credential interpretation",
+                         "File length does not prove a read"]
+                self._text_lines(draw, lines, top=48, visible=8)
+                self._footer(draw, "Up/Down block  Left/Right page")
         elif self.screen == "quick":
             self._title(draw, "Quick actions")
             self._list(draw, [label for label, _ in QUICK], self.row_index, top=47, row_height=20, visible=5)
@@ -2371,7 +2649,7 @@ class App:
             self._list(draw, [item.label for item in self.verify_connections], self.row_index,
                        top=47, row_height=20, visible=5)
             self._footer(draw, "Confirm same device  Enter probe")
-        elif self.screen in {"flash_confirm", "flash_progress", "flash_verify_pending", "flash_same_device_confirm", "flash_start_same_device_confirm", "flash_wireless_prior_confirm", "offline_activate_confirm", "workflow_confirm", "tag_verify_confirm", "output"}:
+        elif self.screen in {"flash_confirm", "flash_progress", "flash_verify_pending", "flash_same_device_confirm", "flash_start_same_device_confirm", "flash_wireless_prior_confirm", "offline_activate_confirm", "workflow_confirm", "tag_verify_confirm", "bwm_wifi_confirm", "bwm_wifi_result", "output"}:
             self._title(draw, self.output_title)
             self._text_lines(draw, self.output_lines, top=48, visible=8)
             footer = "Up/Down review  Enter next/flash" if self.screen == "flash_confirm" else (
@@ -2382,10 +2660,13 @@ class App:
                  "Enter reconnect  Ctrl+C cancel") if self.screen == "flash_progress" else
                 "Enter check  Esc back" if self.screen == "flash_verify_pending" else
                 "Enter confirm same device  Esc cancel" if self.screen in {"flash_same_device_confirm", "flash_start_same_device_confirm"} else
+                "Enter connect  Esc cancel" if self.screen == "bwm_wifi_confirm" else
+                "A save endpoint  Esc back" if self.screen == "bwm_wifi_result" else
                 "Enter run  Esc cancel" if self.screen == "workflow_confirm" else
                 "Enter readback  Esc cancel" if self.screen == "tag_verify_confirm" else
                 "Enter yes  Esc cancel" if self.screen == "flash_wireless_prior_confirm" else
                 "Enter select  Esc cancel" if self.screen == "offline_activate_confirm" else
+                "Please wait  Up/Down scroll" if self.screen == "output" and self.busy else
                 "Up/Down scroll  Esc back")
             self._footer(draw, footer)
         elif self.screen == "updates":
@@ -2441,16 +2722,20 @@ class App:
         elif self.screen.startswith("entry_"):
             title = {"search": "Search commands", "endpoint": "Add endpoint", "pin": "BlueShark PIN",
                      "bwm_passkey": "BWM BLE passkey", "command": "Exact command",
-                     "workflow_command": "Workflow command", "apdu": "APDU hex"}.get(self.entry_kind, "Input")
+                     "workflow_command": "Workflow command", "apdu": "APDU hex",
+                     "bwm_wifi_ssid": "BWM Wi-Fi network", "bwm_wifi_password": "BWM Wi-Fi password"}.get(self.entry_kind, "Input")
             self._title(draw, title)
             hint = {"endpoint": "bt:MAC · ble:MAC · tcp:IP:PORT", "pin": "Default PIN: 1234",
                     "bwm_passkey": "Six digits; factory key: 123456",
                     "command": "Edit arguments, then Enter",
                     "workflow_command": "Fill required value, then Enter",
-                    "apdu": "Hex bytes only · selects card · RF off after"}.get(self.entry_kind, "")
+                    "apdu": "Hex bytes only · selects card · RF off after",
+                    "bwm_wifi_ssid": "Enter the exact network name (32 bytes max)",
+                    "bwm_wifi_password": "Masked · 8–63 ASCII · blank for open Wi-Fi"}.get(self.entry_kind, "")
             draw.text((8, 50), _fit(draw, hint, 303, SMALL), font=SMALL, fill=t.muted)
             draw.rounded_rectangle((5, 68, 315, 135), radius=4, fill=t.panel)
-            lines = _wrap(draw, self.entry + "▌", 295, FONT)
+            visible_entry = "*" * len(self.entry) if self.entry_kind == "bwm_wifi_password" else self.entry
+            lines = _wrap(draw, visible_entry + "▌", 295, FONT)
             for index, line in enumerate(lines[-3:]):
                 draw.text((11, 75 + 17 * index), line, font=FONT, fill=t.text)
             self._footer(draw, "Enter confirm  Esc cancel")

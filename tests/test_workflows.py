@@ -69,6 +69,9 @@ class WorkflowTests(unittest.TestCase):
                         "pm5 bwm setcap --cap 0", "pm5 bwm setcap --cap unknown"):
             with self.subTest(command=command), self.assertRaises(ValueError):
                 self.run_command("bwm_setcap", command)
+        self.assertTrue(self.workflows["bwm_wifi_join"].requires_confirmation)
+        with self.assertRaisesRegex(ValueError, "masked BWM Wi-Fi guide"):
+            self.run_command("bwm_wifi_join", "pm5 bwm wifi on --ssid Home --pwd testpass123")
 
     def test_em_clone_and_sim_need_five_byte_id(self):
         self.assertEqual(self.run_command("em_clone", "lf em 410x clone --id 0f0368568b --q5"),

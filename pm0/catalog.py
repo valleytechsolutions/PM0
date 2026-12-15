@@ -33,6 +33,17 @@ _PYTHON_PACKAGES = {
     "requests": "python3-requests",
 }
 _BUNDLED_PYTHON_MODULES = {"amiibo": "PyAmiibo 0.2"}
+_LIBRARY_ONLY_SCRIPTS = frozenset({
+    "_pm0_graphics.py",  # PM0's graph display adapter.
+    "pm3.py",  # Generated Python binding imported by runnable scripts.
+    "pm3_resources.py",  # Resource lookup imported by recovery scripts.
+    "amiibo/__init__.py",
+    "amiibo/cli.py",
+    "amiibo/crypto.py",
+    "amiibo/keys.py",
+    "amiibo/ntag.py",
+})
+_LIBRARY_ONLY_NOTE = "Library only: imported by other scripts; no direct run action."
 
 
 @dataclass(frozen=True)
@@ -53,6 +64,14 @@ class CommandEntry:
     source_file: Path | None = None
     script_imports: tuple[ScriptImport, ...] = ()
     script_audit_error: str | None = None
+
+    @property
+    def script_execution(self) -> str | None:
+        if self.kind != "script":
+            return None
+        if self.path in _LIBRARY_ONLY_SCRIPTS:
+            return "library_only"
+        return "indexed_unverified"
 
     @property
     def command_line(self) -> str:
@@ -96,7 +115,7 @@ class Catalog:
                     "kind": entry.kind,
                     "available_offline": entry.available_offline,
                     "source_file": str(entry.source_file.resolve().relative_to(source_root)) if entry.source_file else None,
-                    "script_execution": "indexed_unverified" if entry.kind == "script" else None,
+                    "script_execution": entry.script_execution,
                     "script_imports": [vars(item) for item in entry.script_imports],
                     "script_audit_error": entry.script_audit_error,
                 }
@@ -280,9 +299,14 @@ def discover_scripts(source_root: Path, *, only_names: set[str] | None = None) -
         suffix = path.suffix.lower()
         kind = {".lua": "Lua", ".cmd": "command", ".py": "Python"}[suffix]
         imports, audit_error = _audit_python_imports(path, root) if suffix == ".py" else ((), None)
-        details = f"{kind} script: {name}\nRun: script run {name}"
-        if path.name.startswith("_") or (suffix == ".py" and len(relative.parts) > 1):
-            details += "\nThis file may be a library/helper; direct execution is unverified"
+        library_only = name in _LIBRARY_ONLY_SCRIPTS
+        details = f"{kind} script: {name}"
+        if library_only:
+            details += "\n" + _LIBRARY_ONLY_NOTE
+        else:
+            details += f"\nRun: script run {name}"
+            if path.name.startswith("_") or (suffix == ".py" and len(relative.parts) > 1):
+                details += "\nThis file may be a library/helper; direct execution is unverified"
         if imports:
             hints = ", ".join(f"{item.module} ({item.usage}"
                               + (f"; bundled {item.bundled_source}" if item.bundled_source else "")
@@ -312,7 +336,15 @@ def load_reconciled_catalog(path: Path, source_root: Path) -> Catalog:
         raise ValueError("Selected bundle has duplicate script paths")
     commands = [replace(entry, help_text=_SECTION_DIVIDER.split(entry.help_text, maxsplit=1)[0].rstrip())
                 for entry in cached.entries if entry.kind == "command"]
-    scripts = {entry.path: entry for entry in cached.entries if entry.kind == "script"}
+    scripts = {}
+    for entry in (item for item in cached.entries if item.kind == "script"):
+        if entry.script_execution == "library_only":
+            lines = [line for line in entry.help_text.splitlines()
+                     if not line.startswith("Run: script run ")]
+            if _LIBRARY_ONLY_NOTE not in lines:
+                lines.append(_LIBRARY_ONLY_NOTE)
+            entry = replace(entry, help_text="\n".join(lines))
+        scripts[entry.path] = entry
     missing_files = scripts.keys() - set(names)
     if missing_files:
         raise ValueError(f"Selected bundle is missing catalog script: {sorted(missing_files)[0]}")
