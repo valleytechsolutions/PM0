@@ -21,6 +21,7 @@ from .connections import bluetooth_connection_choices, pair_blueshark, pair_bwm,
 from .key_activity import KeyActivity, KeyActivitySnapshot
 from .keys import Key, navigation
 from .theme import THEMES, Theme, load_theme, save_theme, settings_path
+from .workflows import WORKFLOWS, Workflow, validate_workflow_command
 
 
 WIDTH, HEIGHT = 320, 170
@@ -30,6 +31,7 @@ MENU = (
     "All commands",
     "Console",
     "Key activity",
+    "Field workflows",
     "Quick actions",
     "Flash device",
     "Updates",
@@ -199,6 +201,9 @@ class App:
         self.console_scroll = 0
         self.key_activity = KeyActivity()
         self.key_row = 0
+        self.selected_workflow: Workflow | None = None
+        self.workflow_index = 0
+        self.pending_workflow_command: str | None = None
         self.flash_plan = None
         self.pending_flash_choice = None
         self.flash_session = None
@@ -1023,6 +1028,8 @@ class App:
                         self._screen("console")
                 elif item == "Key activity":
                     self._screen("key_workflows")
+                elif item == "Field workflows":
+                    self._screen("workflow_list")
                 elif item == "Quick actions":
                     self._screen("quick")
                 elif item == "Flash device":
@@ -1156,6 +1163,48 @@ class App:
                     self.entry, self.entry_kind = options[self.row_index][1], "command"
                     self.entry_back = "key_workflows"
                     self._screen("entry_command")
+        elif self.screen == "workflow_list":
+            if key == "ESC":
+                self._screen("home")
+            elif key == "UP":
+                self.row_index = (self.row_index - 1) % len(WORKFLOWS)
+            elif key == "DOWN":
+                self.row_index = (self.row_index + 1) % len(WORKFLOWS)
+            elif key.name in {"PAGEUP", "LEFT"}:
+                self.row_index = max(0, self.row_index - 5)
+            elif key.name in {"PAGEDOWN", "RIGHT"}:
+                self.row_index = min(len(WORKFLOWS) - 1, self.row_index + 5)
+            elif key == "ENTER":
+                self.workflow_index = self.row_index
+                self.selected_workflow = WORKFLOWS[self.row_index]
+                self._screen("workflow_detail")
+        elif self.screen == "workflow_detail":
+            if key == "ESC":
+                self._screen("workflow_list", self.workflow_index)
+            elif key == "UP":
+                self.scroll = max(0, self.scroll - 1)
+            elif key == "DOWN":
+                self.scroll += 1
+            elif key == "PAGEUP":
+                self.scroll = max(0, self.scroll - 8)
+            elif key == "PAGEDOWN":
+                self.scroll += 8
+            elif key == "ENTER" and self.selected_workflow is not None:
+                self.entry = self.selected_workflow.prefill
+                self.entry_kind = "workflow_command"
+                self._screen("entry_workflow_command")
+        elif self.screen == "workflow_confirm":
+            if key == "ESC":
+                self.pending_workflow_command = None
+                self._screen("workflow_detail")
+            elif key == "UP":
+                self.scroll = max(0, self.scroll - 1)
+            elif key == "DOWN":
+                self.scroll += 1
+            elif key == "ENTER" and self.pending_workflow_command is not None:
+                command = self.pending_workflow_command
+                self.pending_workflow_command = None
+                self._run_command(command)
         elif self.screen == "quick":
             if key == "ESC":
                 self._screen("home")
@@ -1411,7 +1460,8 @@ class App:
     def _handle_entry(self, key: Key) -> None:
         if key == "ESC":
             target = {"search": "catalog", "pin": "devices", "bwm_passkey": "devices",
-                      "endpoint": "devices", "command": self.entry_back}.get(self.entry_kind, "home")
+                      "endpoint": "devices", "command": self.entry_back,
+                      "workflow_command": "workflow_detail"}.get(self.entry_kind, "home")
             self._screen(target)
         elif key == "BACKSPACE":
             self.entry = self.entry[:-1]
@@ -1446,6 +1496,27 @@ class App:
                     self._task("pair", lambda: pair_blueshark(address, value))
             elif self.entry_kind == "command" and value:
                 self._run_command(value)
+            elif self.entry_kind == "workflow_command" and self.selected_workflow is not None:
+                workflow = self.selected_workflow
+                try:
+                    command = validate_workflow_command(workflow, value)
+                except ValueError as exc:
+                    self._show_output("Check workflow input", str(exc), back="workflow_detail")
+                    return
+                if self.active is None:
+                    self._show_output("Select a Proxmark", "Choose the USB or Bluetooth connection in Connections before running this workflow.", back="workflow_detail")
+                    return
+                if self.catalog is not None and self.catalog.get(workflow.command) is None:
+                    self._show_output("Unavailable command", "The selected upstream client does not list this workflow command. Browse All commands for this version.", back="workflow_detail")
+                    return
+                if workflow.requires_confirmation:
+                    self.pending_workflow_command = command
+                    action = {"write": "write a tag", "simulate": "emulate a tag",
+                              "test": "send a sequence of simulated IDs"}[workflow.impact]
+                    self._show_output("Confirm field action", f"This will {action} using the selected Proxmark.\n\n{command}\n\nPress Enter to run; Esc cancels.", back="workflow_detail")
+                    self.screen = "workflow_confirm"
+                else:
+                    self._run_command(command)
         elif (key.char and (self.entry_kind == "command" or len(self.entry) < 512)
               and ord(key.char[0]) >= 32):
             self.entry += key.char
@@ -1548,6 +1619,19 @@ class App:
             self._list(draw, [item[0] for item in self._key_workflow_options()], self.row_index,
                        top=47, row_height=20, visible=5)
             self._footer(draw, "Enter edit command  Esc home")
+        elif self.screen == "workflow_list":
+            self._title(draw, "Field workflows")
+            self._list(draw, [item.label for item in WORKFLOWS], self.row_index,
+                       top=47, row_height=20, visible=5, page_aligned=True)
+            self._footer(draw, "Left/Right page  Enter guide")
+        elif self.screen == "workflow_detail":
+            workflow = self.selected_workflow
+            self._title(draw, workflow.label if workflow else "Workflow")
+            if workflow is not None:
+                details = (workflow.description + "\n\nExact RRG command: " + workflow.command +
+                           "\n" + workflow.input_hint + "\n\nRuns on selected connection.")
+                self._text_lines(draw, _wrap(draw, details, 300), top=48, visible=8)
+            self._footer(draw, "Enter edit/run  Up/Down read")
         elif self.screen == "quick":
             self._title(draw, "Quick actions")
             self._list(draw, [label for label, _ in QUICK], self.row_index, top=47, row_height=20, visible=5)
@@ -1561,7 +1645,7 @@ class App:
             self._list(draw, [item.label for item in self.verify_connections], self.row_index,
                        top=47, row_height=20, visible=5)
             self._footer(draw, "Confirm same device  Enter probe")
-        elif self.screen in {"flash_confirm", "flash_progress", "flash_verify_pending", "flash_same_device_confirm", "flash_start_same_device_confirm", "flash_wireless_prior_confirm", "offline_activate_confirm", "output"}:
+        elif self.screen in {"flash_confirm", "flash_progress", "flash_verify_pending", "flash_same_device_confirm", "flash_start_same_device_confirm", "flash_wireless_prior_confirm", "offline_activate_confirm", "workflow_confirm", "output"}:
             self._title(draw, self.output_title)
             self._text_lines(draw, self.output_lines, top=48, visible=8)
             footer = "Up/Down review  Enter next/flash" if self.screen == "flash_confirm" else (
@@ -1572,6 +1656,7 @@ class App:
                  "Enter reconnect  Ctrl+C cancel") if self.screen == "flash_progress" else
                 "Enter check  Esc back" if self.screen == "flash_verify_pending" else
                 "Enter confirm same device  Esc cancel" if self.screen in {"flash_same_device_confirm", "flash_start_same_device_confirm"} else
+                "Enter run  Esc cancel" if self.screen == "workflow_confirm" else
                 "Enter yes  Esc cancel" if self.screen == "flash_wireless_prior_confirm" else
                 "Enter select  Esc cancel" if self.screen == "offline_activate_confirm" else
                 "Up/Down scroll  Esc back")
@@ -1628,11 +1713,13 @@ class App:
             self._footer(draw, "Enter apply  Esc back")
         elif self.screen.startswith("entry_"):
             title = {"search": "Search commands", "endpoint": "Add endpoint", "pin": "BlueShark PIN",
-                     "bwm_passkey": "BWM BLE passkey", "command": "Exact command"}.get(self.entry_kind, "Input")
+                     "bwm_passkey": "BWM BLE passkey", "command": "Exact command",
+                     "workflow_command": "Workflow command"}.get(self.entry_kind, "Input")
             self._title(draw, title)
             hint = {"endpoint": "bt:MAC · ble:MAC · tcp:IP:PORT", "pin": "Default PIN: 1234",
                     "bwm_passkey": "Six digits; factory key: 123456",
-                    "command": "Edit arguments, then Enter"}.get(self.entry_kind, "")
+                    "command": "Edit arguments, then Enter",
+                    "workflow_command": "Fill required value, then Enter"}.get(self.entry_kind, "")
             draw.text((8, 50), _fit(draw, hint, 303, SMALL), font=SMALL, fill=t.muted)
             draw.rounded_rectangle((5, 68, 315, 135), radius=4, fill=t.panel)
             lines = _wrap(draw, self.entry + "▌", 295, FONT)

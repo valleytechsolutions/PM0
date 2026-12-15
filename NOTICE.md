@@ -10,4 +10,6 @@ PM0 includes [PyAmiibo 0.2](https://github.com/tobywf/pyamiibo) by Toby Fleming 
 
 The `packaging/pm0.rules` udev rule follows the upstream [Proxmark3 Linux dialout rule](https://github.com/RfidResearchGroup/proxmark3/blob/master/driver/77-pm3-usb-device-blacklist-dialout.rules). The PM0 crown mark in `packaging/icon.svg` and its PNG exports was created for PM0 as a distinct project mark. It is not the RfidResearchGroup logo or an indication of endorsement.
 
+The field workflow menu was informed by the Proxmark payloads in [RaspyJack](https://github.com/7h30th3r0n3/Raspyjack), copyright © 2025 7h30th3r0n3, available under the [MIT license](https://github.com/7h30th3r0n3/Raspyjack/blob/main/LICENSE). PM0's workflow descriptors and validation were written for PM0's existing RRG client; no RaspyJack source or artwork is included. [The feature comparison](docs/RASPYJACK.md) records which ideas were adopted and which still need hardware validation.
+
 PM0 is an independent interface and is not an official RfidResearchGroup release.

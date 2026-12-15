@@ -49,6 +49,21 @@ verified. Do not publish an AppStore package on host evidence alone.
   measured progress. Page through more than two reported keys, then press Esc
   once to inspect raw output and answer any upstream prompt. Compare every
   displayed value with that raw output; check all five themes for legibility.
+- [ ] Browse every Field workflows guide, including the last page, on the
+  Cardputer keyboard. Confirm each guide shows the exact command from the
+  installed upstream catalog, an absent command is blocked, and the selected
+  USB or Bluetooth connection is used. With owned test tags, check LF search,
+  continuous EM410x/HID reading, HF/LF capture and trace review, iCLASS
+  reader/dump, and Classic key recovery against raw console output. Save a
+  raw capture and inspect its actual file rather than inferring success from
+  a screen label.
+- [ ] Before any LF tag write or reader test, confirm a missing or malformed
+  ID is rejected and Esc cancels without sending a command. On a sacrificial
+  writable tag and isolated test reader, exercise the explicit confirmation,
+  compare the written tag's readback with the intended value, and stop each
+  emulation or reader test. Record any upstream option or output differences
+  for the pinned client revision. Do not count a successful command exit as
+  proof that a clone matches the intended ID.
 - [ ] With the pinned master bundle, a selected Proxmark, and a working
   Cardputer audio output, run `script run theremin.py`. Confirm live HF tuning
   changes the sound through the selected USB or wireless connection, then stop
