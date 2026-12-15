@@ -571,9 +571,11 @@ class App:
 
     @staticmethod
     def _guide_works_offline(workflow: Workflow, command: str) -> bool:
-        if workflow.key in {"hf_trace", "data_save"}:
+        if workflow.key in {"hf_trace", "data_save", "data_load", "trace_load", "mf_view"}:
             return True
-        return workflow.key == "trace_save" and "-1" in command.split()
+        if workflow.key in {"trace_save", "hf_mf_list", "lf_search_buffer"}:
+            return bool({"-1", "--buffer"} & set(command.split()))
+        return False
 
     def _apply_catalog_query(self) -> None:
         if self.catalog is None:
@@ -1976,7 +1978,7 @@ class App:
                     return
                 if workflow.requires_confirmation:
                     self.pending_workflow_command = command
-                    action = {"write": "change the target card", "simulate": "emulate a tag",
+                    action = {"write": "change the target device or card", "simulate": "emulate a tag",
                               "test": "send an active command"}[workflow.impact]
                     self._show_output("Confirm field action", f"This will {action} using the selected Proxmark.\n\n{command}\n\nPress Enter to run; Esc cancels.", back=self.workflow_return_screen)
                     self.screen = "workflow_confirm"
@@ -2125,15 +2127,13 @@ class App:
         image = Image.new("RGB", (WIDTH, HEIGHT), t.background)
         draw = ImageDraw.Draw(image)
         draw.rectangle((0, 0, WIDTH, 23), fill=t.panel)
-        draw.ellipse((7, 5, 12, 10), fill=t.accent)
-        draw.ellipse((15, 2, 20, 7), fill=t.accent)
-        draw.ellipse((23, 5, 28, 10), fill=t.accent)
-        draw.line(((9, 10), (12, 16)), fill=t.accent, width=2)
-        draw.line(((17, 7), (17, 16)), fill=t.accent, width=2)
-        draw.line(((25, 10), (22, 16)), fill=t.accent, width=2)
-        draw.line(((11, 16), (23, 16)), fill=t.accent, width=2)
-        draw.line(((13, 19), (21, 19)), fill=t.accent, width=2)
-        draw.text((34, 4), "PM0", font=TITLE, fill=t.accent)
+        draw.rounded_rectangle((2, 1, 76, 22), radius=4, fill="#090A0B",
+                               outline="#9D6A24", width=1)
+        draw.polygon(((6, 7), (9, 13), (11, 5), (14, 11), (17, 3),
+                      (20, 11), (22, 5), (24, 13), (27, 7), (25, 17), (8, 17)),
+                     fill="#F2BE58")
+        draw.line(((8, 15), (25, 15)), fill="#090A0B", width=1)
+        draw.text((34, 4), "PM0", font=TITLE, fill="#F2BE58")
         status = self.active.label if self.active else "Offline"
         draw.text((83, 6), _fit(draw, status, 175, SMALL), font=SMALL, fill=t.muted)
         draw.text((269, 6), __version__, font=SMALL, fill=t.muted)

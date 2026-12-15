@@ -45,6 +45,11 @@ class CatalogTests(unittest.TestCase):
             python = root / "client/pyscripts/hf_example.py"
             python.parent.mkdir(parents=True)
             python.write_text("print('hello')", encoding="utf-8")
+            helper = root / "client/pyscripts/_helper.py"
+            helper.write_text("pass", encoding="utf-8")
+            nested = root / "client/pyscripts/amiibo/__init__.py"
+            nested.parent.mkdir(parents=True)
+            nested.write_text("pass", encoding="utf-8")
             catalog = catalog_from_text(FULL, MARKDOWN, root)
             self.assertEqual(parse_markdown(MARKDOWN)["hf search"][0], False)
             self.assertIn("hf search", parse_fulltext(FULL))
@@ -53,6 +58,10 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(catalog.get("hf_example.lua").command_line, "script run hf_example.lua")
             self.assertEqual(catalog.get("hf_example.cmd").command_line, "script run hf_example.cmd")
             self.assertEqual(catalog.get("hf_example.py").command_line, "script run hf_example.py")
+            self.assertEqual(catalog.get("_helper.py").command_line, "script run _helper.py")
+            self.assertEqual(catalog.get("amiibo/__init__.py").command_line,
+                             "script run amiibo/__init__.py")
+            self.assertIn("direct execution is unverified", catalog.get("amiibo/__init__.py").help_text)
             self.assertEqual(catalog.search("graph")[0].path, "data plot")
 
             artifact = root / "pm0-catalog.json"
@@ -63,6 +72,17 @@ class CatalogTests(unittest.TestCase):
     def test_rejects_empty_catalog(self):
         with self.assertRaises(ValueError):
             catalog_from_text("", "", Path("/unused"))
+
+    def test_fulltext_help_stops_before_next_category_heading(self):
+        fulltext = ("-" * 87 + "\nscript run\navailable offline: yes\n\n"
+                    "usage:\n    script run <filename>\n\n"
+                    + "=" * 87 + "\ntrace\n\n { Trace manipulation... }\n"
+                    + "-" * 87 + "\ntrace list\navailable offline: yes\n\n"
+                    "usage:\n    trace list\n")
+        entries = parse_fulltext(fulltext)
+        self.assertEqual(set(entries), {"script run", "trace list"})
+        self.assertNotIn("Trace manipulation", entries["script run"][1])
+        self.assertTrue(entries["script run"][1].endswith("script run <filename>"))
 
     def test_python_dependency_audit_distinguishes_import_contexts(self):
         with tempfile.TemporaryDirectory() as temp:

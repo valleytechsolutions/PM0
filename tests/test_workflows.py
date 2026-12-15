@@ -35,6 +35,41 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.run_command("iclass_dump", "hf iclass dump --ki 0 --dense"),
                          "hf iclass dump --ki 0 --dense")
 
+    def test_saved_capture_pipeline_stays_offline_until_explicit_device_fetch(self):
+        for key, command in (
+            ("trace_load", "trace load -f capture.trace"),
+            ("hf_mf_list", "hf mf list -1 -c"),
+            ("data_load", "data load -f lf_capture.pm3"),
+            ("lf_search_buffer", "lf search -1uc"),
+            ("data_samples", "data samples -n 10000"),
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(self.run_command(key, command), command)
+        for key, command in (
+            ("trace_load", "trace load -f"),
+            ("data_load", "data load"),
+            ("lf_search_buffer", "lf search"),
+        ):
+            with self.subTest(key=key, command=command), self.assertRaises(ValueError):
+                self.run_command(key, command)
+        # Deliberately fetching the device trace remains editable for a connected session.
+        self.assertEqual(self.run_command("hf_mf_list", "hf mf list -c"),
+                         "hf mf list -c")
+
+    def test_bwm_status_is_read_only_and_setcap_needs_explicit_capacity(self):
+        for key, command in (
+            ("bwm_ble_status", "pm5 bwm ble status"),
+            ("bwm_wifi_status", "pm5 bwm wifi status"),
+            ("bwm_setcap", "pm5 bwm setcap --cap 500"),
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(self.run_command(key, command), command)
+        self.assertTrue(self.workflows["bwm_setcap"].requires_confirmation)
+        for command in ("pm5 bwm setcap", "pm5 bwm setcap --cap",
+                        "pm5 bwm setcap --cap 0", "pm5 bwm setcap --cap unknown"):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                self.run_command("bwm_setcap", command)
+
     def test_em_clone_and_sim_need_five_byte_id(self):
         self.assertEqual(self.run_command("em_clone", "lf em 410x clone --id 0f0368568b --q5"),
                          "lf em 410x clone --id 0f0368568b --q5")

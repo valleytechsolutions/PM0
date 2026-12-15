@@ -66,9 +66,24 @@ WORKFLOWS: tuple[Workflow, ...] = (
     Workflow("hf_trace", "Review HF trace", "trace list", "trace list -t 14a -c",
              "Show the captured HF trace using the upstream decoder.",
              "read", "Run an HF capture first; -t 14a decodes ISO14443-A.", "Capture"),
+    Workflow("hf_mf_list", "Decode Classic trace", "hf mf list", "hf mf list -1 -c",
+             "Annotate a MIFARE Classic trace in the client buffer with the upstream decoder.",
+             "read", "Load a .trace file first; remove -1 to download a fresh trace from the device.", "Capture"),
     Workflow("lf_sniff", "Capture LF signal", "lf sniff", "lf sniff",
              "Capture a low-frequency signal into the Proxmark sample buffer.",
              "capture", "Configure LF trigger and samples in the command editor if needed.", "Capture"),
+    Workflow("data_samples", "Fetch LF samples", "data samples", "data samples -n 10000",
+             "Fetch raw samples from the Proxmark into the client graph buffer after LF capture.",
+             "read", "Choose 512 to 40000 samples with -n, or remove it to fetch the whole buffer.", "Capture"),
+    Workflow("data_load", "Load saved LF samples", "data load", "data load -f ",
+             "Load a saved sample file into the client graph buffer without a Proxmark.",
+             "read", "Enter the saved filename after -f, then use Decode LF buffer.", "Capture"),
+    Workflow("lf_search_buffer", "Decode LF buffer", "lf search", "lf search -1",
+             "Search the client graph buffer for LF tags without using a connected Proxmark.",
+             "read", "Load samples first with data load; -1 keeps this guide offline.", "Capture"),
+    Workflow("trace_load", "Load saved HF trace", "trace load", "trace load -f ",
+             "Load a saved .trace file into the client trace buffer without a Proxmark.",
+             "read", "Enter the filename after -f, then review with Decode Classic trace.", "Capture"),
     Workflow("trace_save", "Save trace buffer", "trace save", "trace save -f ",
              "Download the Proxmark trace to a binary file for later analysis.",
              "capture", "Enter a filename after -f; add -1 to use the trace buffer.", "Capture"),
@@ -204,6 +219,15 @@ WORKFLOWS: tuple[Workflow, ...] = (
     Workflow("emv_search", "Inspect EMV applets", "emv search", "emv search -s -t",
              "Select a compatible card and show detected EMV application data.",
              "read", "Use -a to show APDU frames or -t for decoded TLV.", "Advanced"),
+    Workflow("bwm_ble_status", "Inspect BWM Bluetooth", "pm5 bwm ble status", "pm5 bwm ble status",
+             "Show the Proxmark 5 BWM Bluetooth radio, pairing, bond, and transmit-power settings.",
+             "read", "Connect to a PM5 with BWM; the upstream output may include its passkey.", "Advanced"),
+    Workflow("bwm_wifi_status", "Inspect BWM Wi-Fi", "pm5 bwm wifi status", "pm5 bwm wifi status",
+             "Show the Proxmark 5 BWM Wi-Fi state, IP address, and modem sleep setting.",
+             "read", "Connect to a PM5 with BWM over USB or an available radio link.", "Advanced"),
+    Workflow("bwm_setcap", "Set BWM battery capacity", "pm5 bwm setcap", "pm5 bwm setcap --cap ",
+             "Program the BWM fuel gauge for a replacement cell. This disrupts its learning cycle.",
+             "write", "Enter the battery design capacity in mAh after --cap; run once after a battery change.", "Advanced"),
 )
 
 
@@ -340,11 +364,18 @@ def validate_workflow_command(workflow: Workflow, line: str) -> str:
             raise ValueError("Enter exactly 3 hexadecimal bytes after --aid.")
         if not _hex(_option_value(args, "--fid"), length=2):
             raise ValueError("Enter exactly 1 hexadecimal byte after --fid.")
-    elif workflow.key in {"mf_restore", "mfu_restore", "mf_view", "magic_csave", "trace_save", "data_save", "em_brute"}:
+    elif workflow.key in {"mf_restore", "mfu_restore", "mf_view", "magic_csave", "trace_save", "trace_load", "data_save", "data_load", "em_brute"}:
         if not _option_value(args, "-f", "--file"):
             raise ValueError("Enter a filename after -f.")
         if workflow.key == "magic_csave" and _option_given(args, "--emu"):
             raise ValueError("This guide saves a file; remove --emu to avoid changing emulator memory.")
+    elif workflow.key == "lf_search_buffer":
+        if not _option_given(args, "-1"):
+            raise ValueError("Keep -1 to use the client buffer without a Proxmark.")
+    elif workflow.key == "bwm_setcap":
+        capacity = _option_value(args, "--cap")
+        if not _decimal(capacity) or int(capacity) == 0:
+            raise ValueError("Enter the replacement battery's positive design capacity in mAh after --cap.")
     elif workflow.key == "magic_cload":
         filename = _option_value(args, "-f", "--file")
         emulator = _option_given(args, "--emu")

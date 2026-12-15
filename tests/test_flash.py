@@ -19,7 +19,9 @@ from tests.test_updater import make_bundle
 
 
 def evidence(model: str, port: str) -> flash.DeviceEvidence:
-    return flash.DeviceEvidence(model, port, time.time(), f"Firmware.................. {model}")
+    uid = "00112233445566778899AABB" if model == "pm5" else None
+    return flash.DeviceEvidence(model, port, time.time(), f"Firmware.................. {model}",
+                                processor_uid=uid)
 
 
 def add_legacy_probe(root: Path) -> updater.BundleInfo:
@@ -537,6 +539,18 @@ class FlashTests(unittest.TestCase):
         with self.assertRaisesRegex(flash.FlashError, "exactly one"):
             flash.parse_version_output("Firmware.................. unknown", "/dev/ttyACM0")
 
+    def test_pm5_chip_uid_is_exactly_one_nonzero_96_bit_value(self):
+        stem = "Firmware.................. PM5\n"
+        line = "[#]   --= Processor Unique ID: 0x00112233445566778899aabb\n"
+        self.assertEqual(flash.parse_version_output(stem + line, "ble:AA:BB:CC:DD:EE:FF")
+                         .processor_uid, "00112233445566778899AABB")
+        for suffix in ("", "[#]   --= Processor Unique ID: 0x0\n",
+                       "[#]   --= Processor Unique ID: 0x" + "0" * 24 + "\n",
+                       line + line):
+            with self.subTest(suffix=suffix):
+                self.assertIsNone(flash.parse_version_output(stem + suffix, "/dev/ttyACM0")
+                                  .processor_uid)
+
     def test_bluetooth_serial_is_never_treated_as_usb(self):
         self.assertEqual(flash._transport("/dev/rfcomm0"), "bt")
         with self.assertRaisesRegex(flash.FlashError, "requires USB"):
@@ -556,6 +570,31 @@ class FlashTests(unittest.TestCase):
         old = flash.DeviceEvidence("pm5", port, time.time() - 1000, "Firmware... PM5")
         with self.assertRaisesRegex(flash.FlashError, "stale"):
             flash.prepare_flash(Path("missing"), "pm5", port, "fullimage", old, check_access=False)
+        missing_uid = replace(evidence("pm5", port), processor_uid=None)
+        with self.assertRaisesRegex(flash.FlashError, "Processor Unique ID"):
+            flash.prepare_flash(Path("missing"), "pm5", port, "fullimage",
+                                missing_uid, check_access=False)
+
+    def test_post_flash_verification_rejects_a_different_wireless_endpoint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            bundle = updater.extract_bundle(make_bundle(folder), folder / "extracted")
+            cases = (
+                ("ble:AA:BB:CC:DD:EE:FF", "ble:AA:BB:CC:DD:EE:00"),
+                ("tcp:pm5.local:18888", "tcp:other-pm5.local:18888"),
+                ("/dev/ttyACM0", "ble:AA:BB:CC:DD:EE:FF"),
+            )
+            for original, reconnected in cases:
+                with self.subTest(original=original, reconnected=reconnected):
+                    plan = flash.prepare_flash(bundle.path, "pm5", original, "fullimage",
+                                               evidence("pm5", original), check_access=False)
+                    job = flash.run_flash(plan, process_factory=FakeSession)
+                    job.state = "awaiting_verification"
+                    with self.assertRaisesRegex(flash.FlashError, "same endpoint"):
+                        job.verify_after_reconnect(
+                            reconnected,
+                            runner=mock.Mock(side_effect=AssertionError("must not probe a different device")))
+                    self.assertEqual(job.state, "awaiting_verification")
 
     def test_matching_bundle_builds_exact_upstream_flash_argv(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -712,6 +751,7 @@ class FlashTests(unittest.TestCase):
             def live_runner(argv, **kwargs):
                 output = ("Firmware.................. PM5\n"
                           "OS......... Iceman/HEAD/v4.test-suspect 2026-12-13 22:59:11 b541450fc\n"
+                          "  --= Processor Unique ID: 0x00112233445566778899AABB\n"
                           "  Usercode... 0x0000817E ( ok )\n") if argv[-1] == "hw version" else "[#] Memory\n"
                 return subprocess.CompletedProcess(argv, 0, output, "")
 
@@ -723,6 +763,26 @@ class FlashTests(unittest.TestCase):
             self.assertIsNone(result.bwm_match)
             self.assertFalse(result.complete)
             self.assertEqual(job.state, "verification_incomplete")
+
+    def test_wireless_pm5_verification_rejects_a_different_chip_uid(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            bundle = updater.extract_bundle(make_bundle(folder), folder / "extracted")
+            port = "ble:AA:BB:CC:DD:EE:FF"
+            plan = flash.prepare_flash(bundle.path, "pm5", port, "fullimage",
+                                       evidence("pm5", port), check_access=False)
+            job = flash.run_flash(plan, process_factory=FakeSession)
+            job.state = "awaiting_verification"
+
+            def live_runner(argv, **kwargs):
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    "Firmware.................. PM5\n"
+                    "  --= Processor Unique ID: 0xFFEEDDCCBBAA998877665544\n", "")
+
+            with self.assertRaisesRegex(flash.FlashError, "Processor Unique ID changed"):
+                job.verify_after_reconnect(port, runner=live_runner)
+            self.assertEqual(job.state, "awaiting_verification")
 
     def test_final_start_check_accepts_reenumerated_matching_bootloader(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -764,6 +824,12 @@ class FlashTests(unittest.TestCase):
             probe.assert_called_once_with(bundle.client, port)
             self.assertEqual(checked.plan.evidence, refreshed)
             self.assertFalse(checked.needs_same_device_confirmation)
+            for changed in (None, "FFEEDDCCBBAA998877665544"):
+                with self.subTest(changed_uid=changed), \
+                     mock.patch.object(flash, "probe_device", return_value=replace(
+                         refreshed, processor_uid=changed)):
+                    with self.assertRaisesRegex(flash.FlashError, "Processor Unique ID changed"):
+                        flash.revalidate_flash_start(plan)
             (bundle.path / "pm0-firmware/pm5/fullimage.elf").write_bytes(b"changed")
             with self.assertRaisesRegex(flash.FlashError, "Firmware bundle changed"):
                 flash.revalidate_flash_start(plan)
@@ -837,6 +903,10 @@ class FlashTests(unittest.TestCase):
             low = flash.BwmStatus(port, time.time(), 49, "Charge.................. 49 %")
             with self.assertRaisesRegex(flash.FlashError, "at least 50%"):
                 flash.prepare_bwm_upgrade(bundle.path, port, device, low, check_access=False)
+            with self.assertRaisesRegex(flash.FlashError, "Processor Unique ID"):
+                flash.prepare_bwm_upgrade(bundle.path, port,
+                                          replace(device, processor_uid=None), status,
+                                          check_access=False)
 
     def test_bwm_unconfirmed_final_reply_requires_version_check_before_retry(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -862,7 +932,9 @@ class FlashTests(unittest.TestCase):
             self.assertEqual(job.state, "awaiting_verification")
 
             def live_runner(argv, **kwargs):
-                output = ("Firmware.................. PM5\n" if argv[-1] == "hw version"
+                output = ("Firmware.................. PM5\n"
+                          "  --= Processor Unique ID: 0x00112233445566778899AABB\n"
+                          if argv[-1] == "hw version"
                           else "[#] BWM\n[#]   Firmware............ V1 on ESP32-C2\n")
                 return subprocess.CompletedProcess(argv, 0, output, "")
 

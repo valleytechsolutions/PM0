@@ -207,6 +207,12 @@ verified. Do not publish an AppStore package on host evidence alone.
 
 ## Proxmark 5 and BWM
 
+- [ ] Record the 96-bit `Processor Unique ID` printed by `hw version` before a
+  guided BLE or Wi-Fi PM5 fullimage flash or BLE BWM upgrade. PM0 must see the
+  same ID at final preflight, in the detached write supervisor, and after the
+  reconnect. If older PM5 firmware does not report that ID, use USB for the
+  guided update; a matching model or wireless address alone does not prove
+  physical identity. Verify through the same wireless endpoint used to write.
 - [ ] With the PM5 connected by USB, record live `hw version` and `hw status`.
   Confirm the app selects the PM5 profile from the live response and rejects a
   mismatched RDV4 profile.

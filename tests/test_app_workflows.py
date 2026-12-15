@@ -41,6 +41,18 @@ class FieldWorkflowAppTests(unittest.TestCase):
         self.assertEqual(self.app.selected_workflow.command, command)
         self.assertEqual(self.app.screen, "workflow_detail")
 
+    def select_key(self, key: str):
+        workflow = next(item for item in WORKFLOWS if item.key == key)
+        self.app._screen("home")
+        self.app.menu_index = MENU.index("Field workflows")
+        self.app.handle(Key("ENTER"))
+        self.app.row_index = WORKFLOW_CATEGORIES.index(workflow.category)
+        self.app.handle(Key("ENTER"))
+        guides = workflows_by_category(workflow.category)
+        self.app.row_index = next(i for i, item in enumerate(guides) if item.key == key)
+        self.app.handle(Key("ENTER"))
+        self.assertEqual(self.app.selected_workflow.key, key)
+
     def attach_client(self):
         self.app.active = Connection("Proxmark USB", "/dev/ttyACM0", "usb")
         self.app.client = Path(self.temp.name) / "proxmark3"
@@ -155,6 +167,34 @@ class FieldWorkflowAppTests(unittest.TestCase):
         self.app.entry = "data save -f samples"
         self.app.handle(Key("ENTER"))
         self.app.terminal.send_line.assert_called_once_with("data save -f samples")
+
+    def test_saved_trace_and_graph_guides_run_offline(self):
+        self.select_key("trace_load")
+        self.attach_client()
+        self.app.active = None
+        self.app.terminal_port = None
+        for key, command in (
+            ("trace_load", "trace load -f saved.trace"),
+            ("hf_mf_list", "hf mf list -1 -c"),
+            ("data_load", "data load -f saved.pm3"),
+            ("lf_search_buffer", "lf search -1"),
+            ("mf_view", "hf mf view -f saved.bin"),
+        ):
+            self.select_key(key)
+            self.app.handle(Key("ENTER"))
+            self.app.entry = command
+            self.app.handle(Key("ENTER"))
+            self.app.terminal.send_line.assert_called_once_with(command)
+            self.app.terminal.send_line.reset_mock()
+
+        for key, command in (("hf_mf_list", "hf mf list -c"),
+                             ("data_samples", "data samples -n 10000")):
+            self.select_key(key)
+            self.app.handle(Key("ENTER"))
+            self.app.entry = command
+            self.app.handle(Key("ENTER"))
+            self.assertEqual(self.app.output_title, "Select a Proxmark")
+            self.app.terminal.send_line.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -1,12 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="PM0 crown badge">
-  <rect x="16" y="16" width="480" height="480" rx="94" fill="#061b15"/>
-  <circle cx="256" cy="256" r="204" fill="none" stroke="#278c66" stroke-width="10"/>
-  <!-- Three separate finials and an arced band form an original crown. -->
-  <path d="M137 187h24l25 90h-23zM243 137h26v140h-26zM351 187h24l-26 90h-23z" fill="#20b985"/>
-  <path d="M129 247Q256 314 383 247l-23 67Q256 350 152 314z" fill="#2fe39a"/>
-  <circle cx="149" cy="175" r="20" fill="#d8ffe9"/>
-  <circle cx="256" cy="125" r="22" fill="#d8ffe9"/>
-  <circle cx="363" cy="175" r="20" fill="#d8ffe9"/>
-  <path d="M151 405v-54h28q24 0 24 23t-24 23h-28M221 405v-54l28 30 28-30v54" fill="none" stroke="#e8fff2" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
-  <ellipse cx="322" cy="378" rx="23" ry="28" fill="none" stroke="#e8fff2" stroke-width="16"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Gold PM0 crown on black">
+  <rect x="16" y="16" width="480" height="480" rx="88" fill="#090A0B"/>
+  <rect x="26" y="26" width="460" height="460" rx="78" fill="none" stroke="#9D6A24" stroke-width="5"/>
+  <!-- Five sharp points and a low curved base form a distinct PM0 crown. -->
+  <path d="M91 164 135 242 169 132 213 217 256 94 299 217 343 132 377 242 421 164 392 315Q256 345 120 315Z"
+        fill="#F2BE58" stroke="#A66B20" stroke-width="7" stroke-linejoin="round"/>
+  <path d="M256 99 299 217 256 280Z" fill="#D99632" opacity=".55"/>
+  <path d="M122 288Q256 313 390 288" fill="none" stroke="#090A0B" stroke-width="13"/>
+  <path d="M126 318Q256 344 386 318" fill="none" stroke="#FFE3A5" stroke-width="6"/>
+  <rect x="151" y="360" width="58" height="50" rx="24" fill="#F2BE58"/>
+  <rect x="151" y="360" width="19" height="69" fill="#F2BE58"/>
+  <rect x="170" y="377" width="20" height="17" rx="8" fill="#090A0B"/>
+  <path d="M224 429V360h19l13 22 13-22h19v69h-19v-37l-13 22-13-22v37z" fill="#F2BE58"/>
+  <ellipse cx="337" cy="394.5" rx="28" ry="35" fill="#F2BE58"/>
+  <ellipse cx="337" cy="394.5" rx="10" ry="18" fill="#090A0B"/>
 </svg>

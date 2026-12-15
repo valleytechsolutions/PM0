@@ -27,6 +27,9 @@ MODES = ("bootrom", "fullimage", "both")
 EVIDENCE_MAX_AGE = 300.0
 _ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 _MODEL_LINE = re.compile(r"(?:device|firmware|platform)\s*\.{2,}\s*([^\r\n]+)", re.I)
+_PM5_UID_LINE = re.compile(
+    r"^\s*(?:\[[^\]\r\n]+\]\s*)?--=\s*Processor Unique ID:\s*0x([0-9a-f]{24})\s*$", re.I
+)
 _RDV4_SIGNATURE_OK = re.compile(r"^\s*(?:\[[^\]]+\]\s*)?Signature\.{2,}\s*\(\s*ok\s*\)\s*$", re.I | re.M)
 _RDV4_GENUINE = re.compile(r"\bGenuine Proxmark3 RDV4 signature detected\b", re.I)
 _BOOTLOADER_CAPACITY = re.compile(
@@ -64,6 +67,7 @@ class DeviceEvidence:
     probe_kind: str = "current"
     probe_binary_sha256: str | None = None
     legacy_signature_output: str | None = None
+    processor_uid: str | None = None
 
 
 @dataclass(frozen=True)
@@ -340,8 +344,16 @@ def parse_version_output(output: str, port: str, *, observed_at: float | None = 
     if len(found) != 1:
         raise FlashError("Live hw version did not identify exactly one supported firmware platform")
     model = found.pop()
+    # PM5's AT32F437 reports its factory 96-bit UID through RRG hw version.
+    # It lets a wireless flash bind later probes to the same physical mainchip
+    # even when a BLE address or DNS name remains unchanged.
+    uid_lines = [_PM5_UID_LINE.fullmatch(line) for line in clean.splitlines()]
+    uids = [match.group(1).upper() for match in uid_lines if match is not None]
+    processor_uid = (uids[0] if model == "pm5" and len(uids) == 1
+                     and uids[0] != "0" * 24 else None)
     return DeviceEvidence(model, validate_endpoint(port), time.time() if observed_at is None else observed_at,
-                          clean, usb_product, usb_serial, usb_generation)
+                          clean, usb_product, usb_serial, usb_generation,
+                          processor_uid=processor_uid)
 
 
 def usb_enumeration_generation(port: str | Path, sysfs_root: Path = Path("/sys")) -> str | None:
@@ -638,6 +650,8 @@ def prepare_flash(bundle_root: Path, model: str, port: str, mode: str,
             raise FlashError("The first PM5 bootrom and fullimage flash must use USB")
     if mode in ("bootrom", "both") and transport != "usb":
         raise FlashError("Bootrom flashing requires USB")
+    if model == "pm5" and transport != "usb" and not evidence.processor_uid:
+        raise FlashError("Wireless PM5 flashing requires its 96-bit Processor Unique ID in hw version; use USB if this firmware does not report it")
     if check_access:
         _preflight_port(port)
     try:
@@ -749,6 +763,8 @@ def prepare_bwm_upgrade(bundle_root: Path, port: str, evidence: DeviceEvidence,
         raise FlashError("Charge the PM5 battery to at least 50% before upgrading the BWM")
     if _transport(port) not in ("usb", "ble"):
         raise FlashError("Use USB or BLE for a guided BWM module upgrade")
+    if _transport(port) == "ble" and not evidence.processor_uid:
+        raise FlashError("Wireless BWM upgrade requires the PM5 Processor Unique ID in hw version; use USB if it is unavailable")
     if check_access:
         _preflight_port(port)
     try:
@@ -894,6 +910,10 @@ def revalidate_flash_start(plan: FlashPlan, port: str | None = None,
             raise FlashError("Live device model changed after flash preflight")
         if fresh.probe_kind != plan.evidence.probe_kind:
             raise FlashError("Device firmware protocol changed after flash preflight; prepare a new plan")
+        if plan.model == "pm5" and _transport(selected) != "usb" and (
+                not plan.evidence.processor_uid
+                or fresh.processor_uid != plan.evidence.processor_uid):
+            raise FlashError("PM5 Processor Unique ID changed or is missing after wireless flash preflight")
         if plan.mode == "bwm":
             status = probe_bwm_status(bundle.client, selected)
             if status.charge_percent < 50:
@@ -964,6 +984,7 @@ class FlashJob:
                     (self.plan.bundle.path / MANIFEST).read_bytes()).hexdigest(),
                 model=self.plan.model, mode=self.plan.mode,
                 probe_kind=self.plan.evidence.probe_kind,
+                processor_uid=self.plan.evidence.processor_uid,
                 port=self.active_port,
                 usb_serial=self.plan.evidence.usb_serial,
                 usb_generation=self.active_usb_generation,
@@ -1066,9 +1087,20 @@ class FlashJob:
         if self.state != "awaiting_verification":
             raise FlashError("The flash command has not finished successfully")
         port = validate_endpoint(port)
+        # A wireless endpoint has no USB serial to bind a post-flash response
+        # to the target.  A different BLE address or network endpoint could be
+        # another PM5 running the same image, so do not report it as verified.
+        # USB reconnects may move tty nodes; their serial is checked below.
+        if port != self.plan.port and (
+                _transport(port) != "usb" or _transport(self.plan.port) != "usb"):
+            raise FlashError("Verify a wireless flash through the same endpoint used for the write")
         device = probe_device(self.plan.bundle.client, port, timeout=timeout, runner=runner)
         if device.model != self.plan.model:
             raise FlashError("Reconnected device model does not match the flashed profile")
+        if self.plan.model == "pm5" and _transport(self.plan.port) != "usb" and (
+                not self.plan.evidence.processor_uid
+                or device.processor_uid != self.plan.evidence.processor_uid):
+            raise FlashError("PM5 Processor Unique ID changed or is missing after wireless flash")
         if _transport(port) == "usb":
             original = self.plan.evidence.usb_serial
             if original and device.usb_serial and original != device.usb_serial:

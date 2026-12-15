@@ -20,6 +20,7 @@ import sys
 
 _ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 _DIVIDER = re.compile(r"(?m)^-{87}\s*$")
+_SECTION_DIVIDER = re.compile(r"(?m)^={87}[ \t]*$")
 _OFFLINE = re.compile(r"(?mi)^available offline:\s*(yes|no)\s*$")
 _PYTHON_PACKAGES = {
     "bitarray": "python3-bitarray",
@@ -151,6 +152,10 @@ def parse_fulltext(text: str) -> dict[str, tuple[bool | None, str]]:
     """Preserve each complete upstream help block, even if option syntax shifts."""
     found: dict[str, tuple[bool | None, str]] = {}
     for block in _DIVIDER.split(_ANSI.sub("", text)):
+        # Upstream places a category heading after the last command in each
+        # section, before the next dashed command separator. It belongs to
+        # neither command and would otherwise pollute that command's help.
+        block = _SECTION_DIVIDER.split(block, maxsplit=1)[0]
         lines = block.strip().splitlines()
         if not lines:
             continue
@@ -258,13 +263,13 @@ def discover_scripts(source_root: Path) -> list[CommandEntry]:
         for path in sorted(root.rglob("*")):
             if not path.is_file() or path.suffix.lower() != suffix:
                 continue
-            if path.name.startswith("_") or "test" in path.parts:
-                continue
             relative = path.relative_to(root)
             name = relative.as_posix()
             kind = {".lua": "Lua", ".cmd": "command", ".py": "Python"}[path.suffix.lower()]
             imports, audit_error = _audit_python_imports(path, root) if suffix == ".py" else ((), None)
             details = f"{kind} script: {name}\nRun: script run {name}"
+            if path.name.startswith("_") or (suffix == ".py" and len(relative.parts) > 1):
+                details += "\nThis file may be a library/helper; direct execution is unverified"
             if imports:
                 hints = ", ".join(f"{item.module} ({item.usage}"
                                   + (f"; bundled {item.bundled_source}" if item.bundled_source else "")
