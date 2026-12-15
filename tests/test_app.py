@@ -432,6 +432,7 @@ class AppTests(unittest.TestCase):
         self.app.tick()
         self.assertEqual(self.app.active, link.connection)
         self.assertEqual(load_endpoints(self.config), [link.connection.port])
+        self.assertEqual(load_endpoints(self.app.verified_bluetooth_path), [link.connection.port])
         self.assertEqual(self.app.output_title, "Bluetooth connected")
 
     def test_failed_connection_offers_code_retry_without_saving_endpoint(self):
@@ -464,6 +465,7 @@ class AppTests(unittest.TestCase):
         self.assertIsNone(self.app.active)
 
     def test_renamed_scan_result_requires_explicit_bt_or_ble_selection(self):
+        self.app.client = Path("/client")
         address = "01:23:45:67:89:AB"
         self.app.scanned = [BluetoothDevice(address, "MyCustomWirelessModuleName", "unknown", False)]
         self.app.refresh()
@@ -475,9 +477,10 @@ class AppTests(unittest.TestCase):
         self.app.row_index = 2
         with patch.object(self.app, "_task") as task:
             self.app.handle(Key("ENTER"))
-        task.assert_not_called()
-        self.assertEqual(self.app.active.port, f"ble:{address}")
-        self.assertEqual(load_endpoints(self.config), [f"ble:{address}"])
+        self.assertEqual(task.call_args.args[0], "bluetooth_connect")
+        self.assertEqual(self.app.bluetooth_target.transport_hint, "ble")
+        self.assertIsNone(self.app.active)
+        self.assertEqual(load_endpoints(self.config), [])
 
     def test_renamed_classic_choice_shows_pin_before_pairing(self):
         address = "AA:BB:CC:DD:EE:FF"
@@ -492,6 +495,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.app.pending_pair_address, address)
 
     def test_bwm_pairing_can_be_started_from_a_scanned_or_saved_ble_endpoint(self):
+        self.app.client = Path("/client")
         self.app.scanned = [BluetoothDevice("01:23:45:67:89:AB", "Proxmark5 BWM", "ble", False)]
         self.app.refresh()
         self.app.screen = "devices"
@@ -510,6 +514,13 @@ class AppTests(unittest.TestCase):
 
         self.app.results.put(("pair_bwm", PairingResult("01:23:45:67:89:AB", True, True,
                                                         "Paired and trusted"), None))
+        with patch.object(self.app, "_task") as task:
+            self.app.tick()
+        self.assertEqual(task.call_args.args[0], "bluetooth_connect")
+        self.assertIsNone(self.app.active)
+        self.assertEqual(load_endpoints(self.config), [])
+        link = BluetoothLink(Connection("PM5 BWM", "ble:01:23:45:67:89:AB", "ble"), "pm5", "")
+        self.app.results.put(("bluetooth_connect", link, None))
         self.app.tick()
         self.assertEqual(self.app.active.port, "ble:01:23:45:67:89:AB")
         self.assertEqual(load_endpoints(self.config), ["ble:01:23:45:67:89:AB"])

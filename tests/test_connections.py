@@ -49,6 +49,14 @@ class ConnectionTests(unittest.TestCase):
         with patch("pm0.connections.discover_bluetooth", return_value=[stale, current]):
             self.assertEqual(scan_bluetooth(3, run=run, fresh_only=True), [current])
 
+    def test_verified_address_can_reconnect_when_name_is_missing(self):
+        device = BluetoothDevice("01:23:45:67:89:AB", "01-23-45-67-89-AB", "unknown", True)
+        self.assertEqual(automatic_bluetooth_candidates([device]), [])
+        found = automatic_bluetooth_candidates([device], ("bt:01:23:45:67:89:AB",))
+        self.assertEqual(found[0].transport_hint, "bt")
+        self.assertEqual(automatic_bluetooth_candidates([device], (
+            "bt:01:23:45:67:89:AB", "ble:01:23:45:67:89:AB")), [])
+
     def test_blueshark_connect_pairs_once_then_checks_live_model(self):
         device = BluetoothDevice("01:23:45:67:89:AB", "PM3_RDV4.0", "bt", False)
         with patch("pm0.connections.pair_blueshark") as pair, \

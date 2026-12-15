@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFont
 from . import __version__
 from .apdu import MAX_APDU_BYTES, build_apdu_commands, normalize_apdu_hex, parse_apdu_response
 from .apdu_templates import APDU_TEMPLATES
-from .backend import Connection, discover_usb, find_client, probe_usb_identity, usb_access, validate_endpoint
+from .backend import BluetoothDevice, Connection, discover_usb, find_client, probe_usb_identity, usb_access, validate_endpoint
 from .ble_bridge import BwmBridge
 from .bwm_wifi import WifiJoinResult, WifiProcessGuard, run_bwm_wifi_join, validate_bwm_wifi_settings
 from .classic_dump import ClassicDump, inspect_classic_file
@@ -191,6 +191,8 @@ class App:
         if not self.bundle_dirs:
             raise ValueError("At least one local bundle folder is required")
         self.endpoints = load_endpoints(self.config)
+        self.verified_bluetooth_path = self.config.with_name("bluetooth-verified.json")
+        self.verified_bluetooth = load_endpoints(self.verified_bluetooth_path)
         self.scanned = []
         self.bluetooth_candidates = []
         self.bluetooth_target = None
@@ -705,10 +707,15 @@ class App:
         self._bluetooth_cancel.clear()
         self.bluetooth_target = None
         self._show_output("Connect Bluetooth", "Turn on BlueShark BTpower or the PM5 BWM. Searching nearby devices…", back="devices")
-        self._task("bluetooth_auto_scan", lambda: automatic_bluetooth_candidates(scan_bluetooth(25, fresh_only=True)))
+        verified = tuple(self.verified_bluetooth)
+        self._task("bluetooth_auto_scan", lambda: automatic_bluetooth_candidates(
+            scan_bluetooth(25, fresh_only=True), verified))
 
     def _connect_bluetooth(self, device, code: str | None = None) -> None:
         if self.busy or self._bluetooth_cancel.is_set():
+            return
+        if not self.client:
+            self._show_output("Bluetooth unavailable", "Install an upstream client first.", back="devices")
             return
         self.bluetooth_target = device
         self._show_output("Connect Bluetooth", f"Connecting to {device.name}…", back="devices")
@@ -1024,6 +1031,9 @@ class App:
                     if endpoint not in self.endpoints:
                         self.endpoints.append(endpoint)
                         save_endpoints(self.config, self.endpoints)
+                    if endpoint not in self.verified_bluetooth:
+                        self.verified_bluetooth.append(endpoint)
+                        save_endpoints(self.verified_bluetooth_path, self.verified_bluetooth)
                     self.refresh()
                     self.active = value.connection
                     self._show_output("Bluetooth connected", f"{value.connection.label}\nLive hardware identity verified.\n\nOpen Console or All commands to use your Proxmark. This connection works without Internet access.", back="home")
@@ -1033,15 +1043,13 @@ class App:
                     self._show_output("Bluetooth scan", f"Found {len(value)} device(s). Open Connections to select one.", back="devices")
                 elif kind in {"pair", "pair_bwm"}:
                     if value.paired:
-                        endpoint = f"{'ble' if kind == 'pair_bwm' else 'bt'}:{value.address}"
-                        if endpoint not in self.endpoints:
-                            self.endpoints.append(endpoint)
-                            save_endpoints(self.config, self.endpoints)
-                        self.refresh()
-                        self.active = next((item for item in self.connections if item.port == endpoint), self.active)
+                        transport = "ble" if kind == "pair_bwm" else "bt"
+                        self._bluetooth_cancel.clear()
+                        self._connect_bluetooth(BluetoothDevice(value.address,
+                            "PM5 BWM" if transport == "ble" else "BlueShark", transport, True))
                     self.pending_pair_address = None
-                    self._show_output("BWM BLE pairing" if kind == "pair_bwm" else "BlueShark pairing",
-                                      value.detail, back="devices")
+                    if not value.paired:
+                        self._show_output("Bluetooth pairing", value.detail, back="devices")
                 elif kind == "bridge_start":
                     if self.bridge is None or not self.bridge.alive or value.port != self.bridge.connection.port:
                         self._stop_bridge()
@@ -1748,6 +1756,13 @@ class App:
                         self.pending_pair_address = found.address
                         self.entry, self.entry_kind = "1234", "pin"
                         self._screen("entry_pin")
+                    elif selected.kind in {"bt", "ble"}:
+                        self._close_terminal()
+                        self._stop_bridge()
+                        self._bluetooth_cancel.clear()
+                        self._connect_bluetooth(BluetoothDevice(
+                            selected.port.split(":", 1)[1], selected.label, selected.kind,
+                            found.paired if found else True))
                     else:
                         self._close_terminal()
                         if (self.bridge is not None and self.bridge.alive
@@ -1793,6 +1808,9 @@ class App:
                 if selected.port in self.endpoints:
                     self.endpoints.remove(selected.port)
                     save_endpoints(self.config, self.endpoints)
+                    if selected.port in self.verified_bluetooth:
+                        self.verified_bluetooth.remove(selected.port)
+                        save_endpoints(self.verified_bluetooth_path, self.verified_bluetooth)
                     self.refresh()
             elif key.char.lower() == "i" and self.row_index < len(self.connections):
                 item = self.connections[self.row_index]

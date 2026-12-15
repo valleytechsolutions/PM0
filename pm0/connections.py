@@ -30,19 +30,29 @@ class BluetoothLink:
     version_output: str
 
 
-def automatic_bluetooth_candidates(devices: list[BluetoothDevice]) -> list[BluetoothDevice]:
+def automatic_bluetooth_candidates(devices: list[BluetoothDevice],
+                                   verified_endpoints: tuple[str, ...] = ()) -> list[BluetoothDevice]:
     """Recognize product names, never generic HC-05 radios, for automatic setup.
 
     A name is only a discovery hint. A successful live hardware reply is still
     required before the endpoint is saved or reported as connected.
     """
+    known = {}
+    for endpoint in verified_endpoints:
+        endpoint = validate_endpoint(endpoint)
+        scheme, address = endpoint.split(":", 1)
+        if scheme in {"bt", "ble"}:
+            known.setdefault(address, set()).add(scheme)
     found = {}
     for device in devices:
+        address = validate_endpoint(f"bt:{device.address}")[3:]
         name = re.sub(r"[^a-z0-9]", "", device.name.lower())
         kind = ("ble" if name.startswith(("proxmark5", "pm5", "bwm")) else
                 "bt" if name.startswith(("blueshark", "pm3rdv4", "proxmark3rdv4")) else None)
+        previous = known.get(address, set())
+        if kind is None and len(previous) == 1:
+            kind = next(iter(previous))
         if kind:
-            address = validate_endpoint(f"{kind}:{device.address}").split(":", 1)[1]
             found[address] = BluetoothDevice(address, device.name, kind, device.paired)
     return list(found.values())
 
@@ -250,7 +260,9 @@ def _pair_bluetooth(address: str, code: str, scheme: str, label: str,
                 if "pairing successful" in lower or "already paired" in lower:
                     paired = True
                 if "failed to pair" in lower or "authenticationfailed" in lower:
-                    raise RuntimeError(f"{label} pairing failed; check the passkey and module pairing mode")
+                    reason = re.search(r"org\.bluez\.error\.[a-z]+", lower)
+                    detail = f" ({reason.group(0)})" if reason else ""
+                    raise RuntimeError(f"{label} pairing failed{detail}; check the passkey and module pairing mode")
             if paired:
                 break
         if not paired:
