@@ -18,11 +18,12 @@ from uuid import uuid4
 from .tag_records import TagRecord
 
 
-# Upstream writes saves to ~/.proxmark3 by default. Users may also place them in
-# PM0/dumps. A changed upstream `prefs set savepaths --dump` needs a manual copy.
+# RRG keeps preferences and logs under ~/.proxmark3, while dump output defaults
+# to the user's home directory or file.default.dumppath in preferences.json.
 DUMP_SUFFIXES = frozenset({".bin", ".eml", ".mct", ".mfd", ".json"})
 MAX_DUMPS = 500
 MAX_EXPORT_BYTES = 256 * 1024 * 1024
+MAX_PREFS_BYTES = 64 * 1024
 
 
 def _safe_path(path: Path) -> Path:
@@ -46,6 +47,44 @@ def _is_dump(path: Path) -> bool:
         return path.is_file() and not path.is_symlink()
     except OSError:
         return False
+
+
+def _rrg_dump_directory(home: Path) -> Path:
+    """Use the current RRG dump path, falling back to its home default."""
+    preferences = home / ".proxmark3" / "preferences.json"
+    try:
+        preferences = _safe_path(preferences)
+        descriptor = os.open(preferences, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(descriptor, "rb") as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_PREFS_BYTES:
+                return home
+            raw = stream.read(MAX_PREFS_BYTES + 1)
+        if len(raw) > MAX_PREFS_BYTES:
+            return home
+        settings = json.loads(raw)
+        value = settings.get("file.default.dumppath") if isinstance(settings, dict) else None
+        if not isinstance(value, str) or not value or not Path(value).is_absolute():
+            return home
+        candidate = _safe_path(Path(value))
+        return candidate if candidate.is_dir() else home
+    except (OSError, ValueError, UnicodeError, TypeError):
+        return home
+
+
+def saved_file_directories(home: Path, workspace: Path) -> tuple[Path, ...]:
+    """Return direct, safe folders for upstream dumps and PM0 imports."""
+    home = Path(home)
+    sources = (_rrg_dump_directory(home), home / ".proxmark3", Path(workspace) / "dumps")
+    found: list[Path] = []
+    for source in sources:
+        try:
+            safe = _safe_path(source)
+            if safe not in found:
+                found.append(safe)
+        except (OSError, ValueError):
+            continue
+    return tuple(found)
 
 
 def list_saved_files(directories: tuple[Path, ...]) -> list[Path]:

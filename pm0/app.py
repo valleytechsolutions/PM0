@@ -24,7 +24,7 @@ from .connections import bluetooth_connection_choices, pair_blueshark, pair_bwm,
 from .field_session import FieldSession
 from .key_activity import KeyActivity, KeyActivitySnapshot
 from .keys import Key, navigation
-from .saved_cards import export_record, export_saved_file, list_saved_files
+from .saved_cards import export_record, export_saved_file, list_saved_files, saved_file_directories
 from .tag_records import (TagNotebook, TagRecord, clone_command, simulation_command,
                           compare_readback, readback_command)
 from .theme import THEMES, Theme, load_theme, save_theme, settings_path
@@ -2000,7 +2000,7 @@ class App:
         return sorted(self.tag_notebook.records, key=lambda item: item.last_seen, reverse=True)
 
     def _saved_file_dirs(self) -> tuple[Path, ...]:
-        return (Path.home() / ".proxmark3", self.workspace / "dumps")
+        return saved_file_directories(Path.home(), self.workspace)
 
     def _saved_files(self) -> list[Path]:
         return list_saved_files(self._saved_file_dirs())
@@ -2318,7 +2318,7 @@ class App:
                            top=47, row_height=20, visible=5, page_aligned=True)
             else:
                 draw.text((8, 55), "No saved files in default paths.", font=FONT, fill=t.muted)
-                draw.text((8, 75), "Check ~/.proxmark3 or PM0/dumps.", font=SMALL, fill=t.muted)
+                draw.text((8, 75), "Check RRG dump path or PM0/dumps.", font=SMALL, fill=t.muted)
             self._footer(draw, "Left/Right page  Enter inspect")
         elif self.screen == "saved_file_detail":
             path = self.saved_file_path

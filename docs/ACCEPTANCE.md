@@ -15,8 +15,8 @@ verified. Do not publish an AppStore package on host evidence alone.
 - [ ] On the stock Cardputer Zero, record `cat /etc/os-release`,
   `dpkg --print-architecture`, `python3 --version`, and `df -h /`.
   Copy the package and its `.sha256` file to the device and run
-  `sha256sum -c pm0_0.1.17_arm64.deb.sha256` before installation.
-  Run `sudo apt install --simulate --no-remove ./pm0_0.1.17_arm64.deb`; confirm that its
+  `sha256sum -c pm0_0.1.18_arm64.deb.sha256` before installation.
+  Run `sudo apt install --simulate --no-remove ./pm0_0.1.18_arm64.deb`; confirm that its
   dependencies resolve and that no unrelated packages would be removed. Save
   the output. CI simulates installation on Debian Trixie ARM64, which does not
   prove resolution on the device's exact stock image.
@@ -98,8 +98,10 @@ verified. Do not publish an AppStore package on host evidence alone.
   Restart PM0 and verify the saved entries reload. Check malformed,
   ambiguous, and missing decoder output does not create a tag record.
 - [ ] Open Saved cards offline. Browse notebook IDs and exact RRG save files in
-  the upstream default `~/.proxmark3` folder and PM0/dumps. Confirm a custom
-  upstream save path can be copied into PM0/dumps for browsing. Export one ID
+  the upstream dump folder from `~/.proxmark3/preferences.json`, or the home
+  fallback when that setting is missing, plus PM0/dumps. Set a custom RRG dump
+  path and confirm PM0 reads direct files there; malformed, relative, missing,
+  or symlinked path settings must fall back safely. Export one ID
   with X and confirm the output is PM0 observation JSON with its original
   evidence, clearly identified as an ID rather than card memory. Export one
   upstream binary dump with X, compare every copied byte to its source, and
