@@ -24,6 +24,7 @@ from .classic_dump import ClassicDump, inspect_classic_file
 from .iclass_dump import IclassDump, inspect_iclass_file
 from .connections import (automatic_bluetooth_candidates, bluetooth_connection_choices,
                           connect_bluetooth, pair_blueshark, pair_bwm, scan_bluetooth)
+from .controls import HELP_SCREENS, controls_text
 from .field_session import FieldSession
 from .key_activity import KeyActivity, KeyActivitySnapshot
 from .keys import Key, navigation
@@ -54,6 +55,8 @@ MENU = (
     "Files",
     "Themes",
     "Raw console capture",
+    "System check",
+    "Help & controls",
 )
 QUICK = (
     ("Hardware version", "hw version"),
@@ -197,6 +200,7 @@ class App:
         self.bluetooth_candidates = []
         self.bluetooth_target = None
         self._bluetooth_cancel = threading.Event()
+        self.bluetooth_setup_running = False
         self.connections: list[Connection] = []
         self.active: Connection | None = None
         self.menu_index = 0
@@ -207,6 +211,8 @@ class App:
         self.output_text = ""
         self.output_lines: list[str] = []
         self.scroll = 0
+        self.controls_lines: list[str] | None = None
+        self.controls_scroll = 0
         self.entry = ""
         self.entry_kind = ""
         self.entry_back = "catalog_detail"
@@ -329,6 +335,32 @@ class App:
         self.scroll = 0
         if name == "console":
             self.console_scroll = 0
+
+    def _open_controls(self) -> None:
+        if self.busy or self.flash_session is not None:
+            return
+        measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+        self.controls_lines = _wrap(measure, controls_text(self.screen), 300)
+        self.controls_scroll = 0
+
+    def _open_diagnostics(self) -> None:
+        if self.busy:
+            return
+        from .diagnostics import collect_diagnostics
+        self._show_output("System check", "Checking local setup and bundle status…", back="home")
+        self._task("diagnostics", collect_diagnostics)
+
+    def _page_selection(self, key: Key, count: int, *, page_size: int = 5,
+                        attribute: str = "row_index") -> bool:
+        """Move a list without wrapping, including empty and shortened lists."""
+        if key.name not in {"LEFT", "RIGHT", "PAGEUP", "PAGEDOWN", "HOME", "END"}:
+            return False
+        last = max(0, count - 1)
+        current = max(0, min(getattr(self, attribute), last))
+        target = (0 if key == "HOME" else last if key == "END" else
+                  current + (-page_size if key.name in {"LEFT", "PAGEUP"} else page_size))
+        setattr(self, attribute, max(0, min(target, last)))
+        return True
 
     def _show_output(self, title: str, body: str, *, back: str = "home",
                      screen: str = "output") -> None:
@@ -706,6 +738,7 @@ class App:
         self._stop_bridge()
         self._bluetooth_cancel.clear()
         self.bluetooth_target = None
+        self.bluetooth_setup_running = True
         self._show_output("Connect Bluetooth", "Turn on BlueShark BTpower or the PM5 BWM. Searching nearby devices…", back="devices")
         verified = tuple(self.verified_bluetooth)
         self._task("bluetooth_auto_scan", lambda: automatic_bluetooth_candidates(
@@ -718,6 +751,7 @@ class App:
             self._show_output("Bluetooth unavailable", "Install an upstream client first.", back="devices")
             return
         self.bluetooth_target = device
+        self.bluetooth_setup_running = True
         self._show_output("Connect Bluetooth", f"Connecting to {device.name}…", back="devices")
         client = self.client
         self._task("bluetooth_connect", lambda: connect_bluetooth(
@@ -960,12 +994,18 @@ class App:
                     if self._bluetooth_cancel.is_set():
                         if kind != "bluetooth_progress":
                             self.busy = False
+                            if self.bluetooth_setup_running:
+                                self.bluetooth_setup_running = False
+                                self._show_output("Bluetooth cancelled", "Connection setup stopped. No new connection was saved.", back="devices")
+                                changed = True
                         continue
                     if kind == "bluetooth_progress":
                         self._show_output("Connect Bluetooth", value, back="devices")
                         changed = True
                         continue
                 self.busy = False
+                if kind in {"bluetooth_auto_scan", "bluetooth_connect"}:
+                    self.bluetooth_setup_running = False
                 changed = True
                 if error:
                     if kind == "bluetooth_connect":
@@ -997,6 +1037,9 @@ class App:
                             "updates" if kind in {"update", "activate"} else
                             "devices" if kind in {"bluetooth", "bluetooth_auto_scan", "pair", "pair_bwm", "bridge_start"} else "home")
                     self._show_output(kind.replace("_", " ").title(), error, back=back)
+                elif kind == "diagnostics":
+                    from .diagnostics import format_diagnostics
+                    self._show_output("System check", format_diagnostics(value), back="home")
                 elif kind == "catalog":
                     self.catalog = value
                     self._apply_catalog_query()
@@ -1284,11 +1327,39 @@ class App:
             self._show_output("Reconnect blocked", str(exc), back="flash_progress")
 
     def handle(self, key: Key) -> None:
+        if self.controls_lines is not None:
+            if key.name in {"ESC", "ENTER"} or key.char == "?":
+                self.controls_lines = None
+                return
+            key = navigation(key)
+            last = max(0, len(self.controls_lines) - 8)
+            if key == "HOME":
+                self.controls_scroll = 0
+            elif key == "END":
+                self.controls_scroll = last
+            elif key.name in {"UP", "DOWN", "LEFT", "RIGHT", "PAGEUP", "PAGEDOWN"}:
+                step = 1 if key.name in {"UP", "DOWN"} else 8
+                direction = -1 if key.name in {"UP", "LEFT", "PAGEUP"} else 1
+                self.controls_scroll = max(0, min(last, self.controls_scroll + direction * step))
+            return
         if self.screen.startswith("entry_"):
             self._handle_entry(key)
             return
         if self.screen == "console":
             self._handle_console(key)
+            return
+        if key.char == "?" and self.screen in HELP_SCREENS:
+            self._open_controls()
+            return
+        if (key == "ESC" and self.screen == "output" and self.busy
+                and self.bluetooth_setup_running):
+            self._bluetooth_cancel.set()
+            self._show_output("Cancelling Bluetooth", "Waiting for the current scan or hardware check to finish…", back="devices")
+            return
+        # C is a named Connections action. Handle it before the optional
+        # F/X/Z/C letter-arrow aliases; the real Fn+Right key remains a page key.
+        if self.screen == "devices" and key.char.lower() == "c":
+            self._auto_bluetooth()
             return
         if self.screen == "apdu_result":
             if key == "ESC":
@@ -1639,6 +1710,8 @@ class App:
             return
         key = navigation(key)
         if self.screen == "home":
+            if self._page_selection(key, len(MENU), page_size=6, attribute="menu_index"):
+                return
             if key == "ESC":
                 self.done = True
             elif key == "UP":
@@ -1655,6 +1728,10 @@ class App:
                 elif item == "Console":
                     if self._ensure_terminal():
                         self._screen("console")
+                elif item == "System check":
+                    self._open_diagnostics()
+                elif item == "Help & controls":
+                    self._open_controls()
                 elif item == "Key activity":
                     self._screen("key_workflows")
                 elif item == "Field workflows":
@@ -1725,13 +1802,15 @@ class App:
                 self.entry_kind = "apdu"
                 self._screen("entry_apdu")
         elif self.screen == "bluetooth_choose":
+            if self._page_selection(key, len(self.bluetooth_candidates)):
+                return
             if key == "ESC":
                 self._screen("devices")
-            elif key == "UP":
+            elif key == "UP" and self.bluetooth_candidates:
                 self.row_index = (self.row_index - 1) % len(self.bluetooth_candidates)
-            elif key == "DOWN":
+            elif key == "DOWN" and self.bluetooth_candidates:
                 self.row_index = (self.row_index + 1) % len(self.bluetooth_candidates)
-            elif key == "ENTER":
+            elif key == "ENTER" and self.bluetooth_candidates:
                 self._connect_bluetooth(self.bluetooth_candidates[self.row_index])
         elif self.screen == "bluetooth_retry":
             if key == "ESC":
@@ -1742,6 +1821,8 @@ class App:
                 self._screen("entry_pin")
         elif self.screen == "devices":
             options = self._device_options()
+            if self._page_selection(key, len(options)):
+                return
             if key == "ESC":
                 self._screen("home")
             elif key == "UP":
@@ -1787,8 +1868,6 @@ class App:
                 else:
                     self.entry, self.entry_kind = "", "endpoint"
                     self._screen("entry_endpoint")
-            elif key.char.lower() == "c":
-                self._auto_bluetooth()
             elif key.char.lower() == "p" and self.row_index < len(self.connections):
                 selected = self.connections[self.row_index]
                 if selected.kind == "ble":
@@ -1818,16 +1897,14 @@ class App:
                     identity, access = probe_usb_identity(item.port), usb_access(item.port)
                     self._show_output("USB identity", f"{identity.product or 'Unknown product'}\n{identity.model_hint} ({identity.confidence})\n{access.detail}", back="devices")
         elif self.screen == "catalog":
+            if self._page_selection(key, len(self.catalog_entries)):
+                return
             if key == "ESC":
                 self._screen("home")
             elif key == "UP" and self.catalog_entries:
                 self.row_index = (self.row_index - 1) % len(self.catalog_entries)
             elif key == "DOWN" and self.catalog_entries:
                 self.row_index = (self.row_index + 1) % len(self.catalog_entries)
-            elif key.name in {"PAGEUP", "LEFT"} and self.catalog_entries:
-                self.row_index = max(0, self.row_index - 5)
-            elif key.name in {"PAGEDOWN", "RIGHT"} and self.catalog_entries:
-                self.row_index = min(len(self.catalog_entries) - 1, self.row_index + 5)
             elif key == "ENTER" and self.catalog_entries:
                 self.selected_command = self.catalog_entries[self.row_index]
                 self._screen("catalog_detail")
@@ -2093,6 +2170,8 @@ class App:
                         self._show_output("Rollback", str(exc), back="updates")
         elif self.screen == "bundle_picker":
             bundles = self.bundle_entries
+            if self._page_selection(key, len(bundles)):
+                return
             if key == "ESC":
                 self._screen("updates", 2)
             elif key.char.lower() == "r":
@@ -2118,6 +2197,8 @@ class App:
                 self._activate_staged(offline=True)
         elif self.screen == "files":
             files = self._files()
+            if self._page_selection(key, len(files)):
+                return
             if key == "ESC":
                 if self.file_dir == self.file_root:
                     self._screen("home")
@@ -2152,6 +2233,8 @@ class App:
                         body = f"Could not read {selected}: {exc}"
                     self._show_output(selected.name, body, back="files")
         elif self.screen == "themes":
+            if self._page_selection(key, len(THEMES)):
+                return
             if key == "ESC":
                 self._screen("home")
             elif key == "UP":
@@ -2496,11 +2579,18 @@ class App:
         status = self.active.label if self.active else "Offline"
         draw.text((83, 6), _fit(draw, status, 175, SMALL), font=SMALL, fill=t.muted)
         draw.text((269, 6), __version__, font=SMALL, fill=t.muted)
+        if self.controls_lines is not None:
+            self._title(draw, "Help & controls")
+            visible = self.controls_lines[self.controls_scroll:self.controls_scroll + 8]
+            for index, line in enumerate(visible):
+                draw.text((8, 48 + 13 * index), line, font=SMALL, fill=t.text)
+            self._footer(draw, "Arrows scroll/page  Esc returns")
+            return image
         if self.screen == "home":
             choices = ["Stop raw capture" if item == "Raw console capture" and self.capture_stream is not None
                        else item for item in MENU]
-            self._list(draw, choices, self.menu_index, top=30, row_height=19, visible=6)
-            self._footer(draw, "Up/Down  Enter  Esc exit")
+            self._list(draw, choices, self.menu_index, top=30, row_height=19, visible=6, page_aligned=True)
+            self._footer(draw, "Left/Right page  Enter  ? help")
         elif self.screen == "apdu":
             self._title(draw, "APDU explorer")
             lines = ["ISO14443-4 · one command at a time",
@@ -2545,15 +2635,15 @@ class App:
             self._title(draw, "Choose your Proxmark")
             labels = [f"{'BlueShark' if item.transport_hint == 'bt' else 'PM5 BWM'} · {item.address[-5:]}"
                       for item in self.bluetooth_candidates]
-            self._list(draw, labels, self.row_index, top=47, row_height=20, visible=5)
+            self._list(draw, labels, self.row_index, top=47, row_height=20, visible=5, page_aligned=True)
             self._footer(draw, "Enter connect  Esc back")
         elif self.screen == "devices":
             self._title(draw, "Connections")
-            self._list(draw, self._device_options(), self.row_index, top=47, row_height=20, visible=5)
+            self._list(draw, self._device_options(), self.row_index, top=47, row_height=20, visible=5, page_aligned=True)
             selected = self.connections[self.row_index] if self.row_index < len(self.connections) else None
             self._footer(draw, "Enter select  P pair  B bridge" if selected and selected.kind == "ble"
                          else "Enter select  B stop bridge" if selected and selected.kind == "bridge"
-                         else "C connect BT  Enter select")
+                         else "C connect BT  Enter  ? help")
         elif self.screen == "catalog":
             self._title(draw, f"Commands {len(self.catalog_entries)}" + (f" · {self.catalog_query}" if self.catalog_query else ""))
             names = [item.path if item.kind == "command" else f"{item.kind}: {item.path}" for item in self.catalog_entries]
@@ -2781,6 +2871,7 @@ class App:
                 "Enter yes  Esc cancel" if self.screen == "flash_wireless_prior_confirm" else
                 "Enter select  Esc cancel" if self.screen == "offline_activate_confirm" else
                 "Enter pairing code  Esc back" if self.screen == "bluetooth_retry" else
+                "Esc cancel setup  Up/Down scroll" if self.screen == "output" and self.busy and self.bluetooth_setup_running else
                 "Please wait  Up/Down scroll" if self.screen == "output" and self.busy else
                 "Up/Down scroll  Esc back")
             self._footer(draw, footer)
@@ -2801,8 +2892,8 @@ class App:
             if bundles:
                 labels = [("No SHA  " if not self._bundle_has_sidecar(path) else "")
                           + path.name[11:23] + " · " + path.parent.name for path in bundles]
-                self._list(draw, labels, self.row_index, top=47, row_height=20, visible=5)
-                self._footer(draw, "R refresh  Enter stage  Esc back")
+                self._list(draw, labels, self.row_index, top=47, row_height=20, visible=5, page_aligned=True)
+                self._footer(draw, "Left/Right page  R refresh  ? help")
             else:
                 draw.text((8, 49), "Copy bundle + .sha256 to:", font=SMALL, fill=t.muted)
                 draw.text((8, 66), "~/Documents/PM0/updates", font=SMALL, fill=t.text)
@@ -2827,13 +2918,13 @@ class App:
         elif self.screen == "files":
             self._title(draw, "Files · " + self.file_dir.name)
             self._list(draw, [item.name + ("/" if item.is_dir() else "") for item in self._files()] or ["No files"],
-                       self.row_index, top=47, row_height=20, visible=5)
-            self._footer(draw, "L upstream logs  W PM0 files  Esc back")
+                       self.row_index, top=47, row_height=20, visible=5, page_aligned=True)
+            self._footer(draw, "Left/Right page  L logs  W files  ?")
         elif self.screen == "themes":
             self._title(draw, "Color themes")
             self._list(draw, [item.name + ("  [ON]" if item.key == self.theme.key else "") for item in THEMES],
-                       self.row_index, top=47, row_height=20, visible=5)
-            self._footer(draw, "Enter apply  Esc back")
+                       self.row_index, top=47, row_height=20, visible=5, page_aligned=True)
+            self._footer(draw, "Enter apply  Left/Right page  ? help")
         elif self.screen.startswith("entry_"):
             title = {"search": "Search commands", "endpoint": "Add endpoint", "pin": "BlueShark PIN",
                      "bwm_passkey": "BWM BLE passkey", "bluetooth_code": "Bluetooth pairing code", "command": "Exact command",
@@ -2933,6 +3024,12 @@ class App:
                 draw.rounded_rectangle((5, y - 1, 315, y + row_height - 2), radius=3, fill=self.theme.selected)
             draw.text((10, y + 2), _fit(draw, str(items[index]), 296, FONT), font=FONT,
                       fill=self.theme.text if index == selected else self.theme.muted)
+        if len(items) > visible:
+            height = visible * row_height - 2
+            thumb = max(4, round(height * visible / len(items)))
+            offset = round((height - thumb) * min(start, len(items) - visible) / (len(items) - visible))
+            draw.rectangle((317, top, 319, top + height), fill=self.theme.panel)
+            draw.rectangle((317, top + offset, 319, top + offset + thumb), fill=self.theme.muted)
 
     def _text_lines(self, draw, lines, *, top: int, visible: int) -> None:
         self.scroll = min(self.scroll, max(0, len(lines) - visible))

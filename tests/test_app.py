@@ -320,6 +320,135 @@ class AppTests(unittest.TestCase):
             self.app.screen = screen
             self.assertEqual(self.app.render().size, (WIDTH, HEIGHT), screen)
 
+    def test_connections_c_shortcut_wins_over_letter_arrow_but_fn_right_pages(self):
+        self.app.screen = "devices"
+        with patch.object(self.app, "_auto_bluetooth") as connect:
+            self.app.handle(Key("C", "c"))
+            connect.assert_called_once_with()
+            self.app.handle(Key("RIGHT"))
+            self.assertEqual(connect.call_count, 1)
+        self.assertEqual(self.app.row_index, 5)
+        self.app.handle(Key("HOME"))
+        self.app.handle(Key("X", "x"))
+        self.assertEqual(self.app.row_index, 1)
+
+    def test_help_preserves_selection_and_scroll_without_dispatching_actions(self):
+        self.app.screen = "catalog"
+        self.app.row_index, self.app.scroll = 23, 4
+        self.app.catalog_query = "hardware"
+        with patch.object(self.app, "_task") as task, patch.object(self.app, "_run_command") as command:
+            self.app.handle(Key("?", "?"))
+            self.assertIn("All commands", "\n".join(self.app.controls_lines))
+            self.app.handle(Key("RIGHT"))
+            self.assertEqual(self.app.controls_scroll, 8)
+            self.app.handle(Key("END"))
+            self.assertEqual(self.app.controls_scroll, len(self.app.controls_lines) - 8)
+            self.app.handle(Key("HOME"))
+            self.assertEqual(self.app.controls_scroll, 0)
+            for theme in THEMES:
+                self.app.theme = theme
+                self.assertEqual(self.app.render().size, (WIDTH, HEIGHT))
+            self.app.handle(Key("ESC"))
+            task.assert_not_called()
+            command.assert_not_called()
+        self.assertIsNone(self.app.controls_lines)
+        self.assertEqual((self.app.screen, self.app.row_index, self.app.scroll, self.app.catalog_query),
+                         ("catalog", 23, 4, "hardware"))
+
+    def test_help_menu_and_question_mark_leave_console_and_text_input_intact(self):
+        self.app.menu_index = MENU.index("Help & controls")
+        self.app.handle(Key("ENTER"))
+        self.assertIn("Console", self.app.controls_lines)
+        self.app.handle(Key("ENTER"))
+        self.assertIsNone(self.app.controls_lines)
+        self.app.screen, self.app.entry_kind, self.app.entry = "entry_search", "search", ""
+        self.app.handle(Key("?", "?"))
+        self.assertEqual(self.app.entry, "?")
+        self.assertIsNone(self.app.controls_lines)
+        self.app.screen = "console"
+        self.app.terminal = Mock(alive=True)
+        self.app.handle(Key("?", "?"))
+        self.app.terminal.send.assert_called_once_with("?")
+        self.assertIsNone(self.app.controls_lines)
+
+    def test_main_lists_page_and_bound_first_last_selection(self):
+        self.app.handle(Key("RIGHT"))
+        self.assertEqual(self.app.menu_index, 6)
+        self.app.handle(Key("END"))
+        self.assertEqual(self.app.menu_index, len(MENU) - 1)
+        self.app.handle(Key("RIGHT"))
+        self.assertEqual(self.app.menu_index, len(MENU) - 1)
+        self.app.handle(Key("HOME"))
+        self.assertEqual(self.app.menu_index, 0)
+        self.app.workspace.mkdir(parents=True, exist_ok=True)
+        for index in range(13):
+            (self.app.workspace / f"sample-{index:02d}.txt").write_text("saved output")
+        self.app.bundle_entries = [self.root / f"bundle-{index}.tar.gz" for index in range(13)]
+        self.app.bluetooth_candidates = [BluetoothDevice(f"00:11:22:33:44:{index:02X}", "BlueShark", "bt", True)
+                                         for index in range(13)]
+        for screen in ("files", "bundle_picker", "bluetooth_choose"):
+            with self.subTest(screen=screen):
+                self.app.screen, self.app.row_index = screen, 0
+                self.app.handle(Key("PAGEDOWN"))
+                self.assertEqual(self.app.row_index, 5)
+                self.app.handle(Key("END"))
+                self.assertEqual(self.app.row_index, 12)
+                self.app.handle(Key("RIGHT"))
+                self.assertEqual(self.app.row_index, 12)
+                self.app.handle(Key("HOME"))
+                self.assertEqual(self.app.row_index, 0)
+
+    def test_empty_bluetooth_chooser_and_bundle_list_page_without_selecting(self):
+        for screen in ("bluetooth_choose", "bundle_picker"):
+            self.app.screen, self.app.row_index = screen, 2
+            for name in ("END", "UP", "DOWN", "ENTER"):
+                self.app.handle(Key(name))
+            self.assertEqual(self.app.row_index, 0)
+
+    def test_connections_paging_displays_the_next_whole_page(self):
+        self.app.connections = [Connection(f"USB candidate {index:02d}", f"/dev/ttyACM{index}", "usb")
+                                for index in range(13)]
+        self.app.screen, self.app.row_index = "devices", 0
+        self.app.handle(Key("RIGHT"))
+        with patch.object(ImageDraw.ImageDraw, "text", autospec=True) as draw:
+            self.app.render()
+        labels = [call.args[2] for call in draw.call_args_list
+                  if isinstance(call.args[2], str) and call.args[2].startswith("USB candidate")]
+        self.assertEqual(labels, [f"USB candidate {index:02d}" for index in range(5, 10)])
+
+    def test_cancelled_bluetooth_scan_cannot_start_pairing_or_save_a_result(self):
+        self.app.client = Path("/client")
+        with patch.object(self.app, "_task"):
+            self.app._auto_bluetooth()
+        self.app.busy = True
+        self.app.handle(Key("ESC"))
+        self.assertTrue(self.app._bluetooth_cancel.is_set())
+        self.assertTrue(self.app.busy)
+        self.assertEqual(self.app.output_title, "Cancelling Bluetooth")
+        self.app.results.put(("bluetooth_auto_scan", [BluetoothDevice("01:23:45:67:89:AB", "BlueShark", "bt", False)], None))
+        with patch.object(self.app, "_connect_bluetooth") as connect:
+            self.assertTrue(self.app.tick(), "Cancellation completion must redraw the display")
+        connect.assert_not_called()
+        self.assertFalse(self.app.busy)
+        self.assertEqual(self.app.output_title, "Bluetooth cancelled")
+        self.assertEqual(load_endpoints(self.config), [])
+        self.app.handle(Key("ESC"))
+        self.assertEqual(self.app.screen, "devices")
+
+    def test_system_check_runs_background_local_diagnostics_and_renders_report(self):
+        collect, formatter = Mock(return_value={"ok": True}), Mock(return_value="Local checks passed")
+        diagnostics = SimpleNamespace(collect_diagnostics=collect, format_diagnostics=formatter)
+        self.app.menu_index = MENU.index("System check")
+        with patch.dict("sys.modules", {"pm0.diagnostics": diagnostics}), patch.object(self.app, "_task") as task, \
+                patch.object(self.app, "_run_command") as run:
+            self.app.handle(Key("ENTER"))
+            self.assertEqual(task.call_args.args, ("diagnostics", collect))
+            self.app.results.put(("diagnostics", {"ok": True}, None))
+            self.app.tick()
+            run.assert_not_called()
+        formatter.assert_called_once_with({"ok": True})
+        self.assertEqual((self.app.output_title, self.app.output_text), ("System check", "Local checks passed"))
+
     def test_startup_warns_when_detached_flash_is_still_running(self):
         active = self.root / "flash-state" / "job-1"
         with patch("pm0.flash_process.active_flash_workers", return_value=(active,)):

@@ -54,6 +54,10 @@ class PackagingTests(unittest.TestCase):
                 self.assertIn("Name=PM-Zero", (prefix / "applications/pm0.desktop").read_text())
                 self.assertTrue((prefix / "share/images/pm0.png").is_file())
                 self.assertTrue((stage / "usr/bin/pm0-update").is_file())
+                for command, module in (("pm0-doctor", "diagnostics"), ("pm0-catalog-audit", "catalog_audit")):
+                    self.assertIn(f"python3 -m pm0.{module}", (stage / f"usr/bin/{command}").read_text())
+                self.assertTrue((stage / "usr/share/doc/pm0/README.md").is_file())
+                self.assertTrue((stage / "usr/share/doc/pm0/guide/ACCEPTANCE.md").is_file())
                 self.assertTrue((stage / "usr/lib/udev/rules.d/pm0.rules").is_file())
                 control = (stage / "DEBIAN/control").read_text(encoding="utf-8")
                 self.assertIn("Depends: python3 (>= 3.11), python3-pil, bluez", control)

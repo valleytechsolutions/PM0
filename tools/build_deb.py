@@ -106,11 +106,11 @@ def build(out: Path, bundle: Path | None = None, *, compression: str = "xz") -> 
             "#!/bin/sh\ncd /usr/share/APPLaunch/apps/pm0 || exit 1\nexec /usr/bin/python3 -m pm0 \"$@\"\n",
             True,
         )
-        _write(
-            stage / "usr/bin/pm0-update",
-            "#!/bin/sh\ncd /usr/share/APPLaunch/apps/pm0 || exit 1\nexec /usr/bin/python3 -m pm0.updater \"$@\"\n",
-            True,
-        )
+        for command, module in (("pm0-update", "updater"), ("pm0-doctor", "diagnostics"),
+                                ("pm0-catalog-audit", "catalog_audit")):
+            _write(stage / f"usr/bin/{command}",
+                   f"#!/bin/sh\ncd /usr/share/APPLaunch/apps/pm0 || exit 1\nexec /usr/bin/python3 -m pm0.{module} \"$@\"\n",
+                   True)
         _write(
             stage / APPROOT / "applications" / f"{name}.desktop",
             "[Desktop Entry]\nName=PM-Zero\nExec=/usr/share/APPLaunch/bin/pm0\nTerminal=false\n"
@@ -145,7 +145,17 @@ def build(out: Path, bundle: Path | None = None, *, compression: str = "xz") -> 
         doc = stage / "usr/share/doc" / name
         doc.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / "LICENSE", doc / "copyright")
+        shutil.copy2(ROOT / "LICENSE", doc / "LICENSE")
         shutil.copy2(ROOT / "NOTICE.md", doc / "NOTICE.md")
+        # Ship the same instructions offline instead of requiring the wiki.
+        shutil.copy2(ROOT / "README.md", doc / "README.md")
+        shutil.copytree(ROOT / "docs", doc / "guide", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        (doc / "docs").symlink_to("guide", target_is_directory=True)
+        shutil.copytree(ROOT / "screenshots", doc / "screenshots")
+        vendor_notices = doc / "vendor/pyamiibo-0.2"
+        vendor_notices.mkdir(parents=True)
+        for notice in ("LICENSE.txt", "PM0-PROVENANCE.md"):
+            shutil.copy2(ROOT / "vendor/pyamiibo-0.2" / notice, vendor_notices / notice)
         control = stage / "DEBIAN" / "control"
         script_dependencies = ", ".join(SCRIPT_RUNTIME_PACKAGES) if bundle is not None else ""
         if script_dependencies:

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,6 +17,129 @@ from tools import verify_package
 
 
 class PackageProvenanceTests(unittest.TestCase):
+    def _write_reviewed_support_files(self, extracted):
+        for relative, module in {
+                "usr/share/APPLaunch/bin/pm0": "pm0",
+                "usr/bin/pm0-update": "pm0.updater",
+                "usr/bin/pm0-doctor": "pm0.diagnostics",
+                "usr/bin/pm0-catalog-audit": "pm0.catalog_audit"}.items():
+            path = extracted / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(("#!/bin/sh\ncd /usr/share/APPLaunch/apps/pm0 || exit 1\n"
+                              f'exec /usr/bin/python3 -m {module} "$@"\n').encode("utf-8"))
+            path.chmod(0o755)
+        doc = extracted / "usr/share/doc/pm0"
+        doc.mkdir(parents=True, exist_ok=True)
+        for original, packaged in (("LICENSE", "copyright"), ("LICENSE", "LICENSE"), ("NOTICE.md", "NOTICE.md"),
+                                   ("README.md", "README.md")):
+            shutil.copy2(verify_package.ROOT / original, doc / packaged)
+        shutil.copytree(verify_package.ROOT / "docs", doc / "guide",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        (doc / "docs").symlink_to("guide", target_is_directory=True)
+        shutil.copytree(verify_package.ROOT / "screenshots", doc / "screenshots")
+        vendor_notices = doc / "vendor/pyamiibo-0.2"
+        vendor_notices.mkdir(parents=True)
+        for name in ("LICENSE.txt", "PM0-PROVENANCE.md"):
+            shutil.copy2(verify_package.ROOT / "vendor/pyamiibo-0.2" / name, vendor_notices / name)
+
+    def test_launchers_require_reviewed_target_and_argument_forwarding(self):
+        installed = self.root / "launcher-fixture"
+        self._write_reviewed_support_files(installed)
+        hashes = verify_package._verify_launchers(installed)
+        self.assertEqual(set(hashes), {"usr/share/APPLaunch/bin/pm0", "usr/bin/pm0-update",
+                                      "usr/bin/pm0-doctor", "usr/bin/pm0-catalog-audit"})
+        for relative in hashes:
+            path = installed / relative
+            original = path.read_bytes()
+            with self.subTest(launcher=relative, mutation="wrong module"):
+                path.write_bytes(original.replace(b"python3 -m pm0", b"python3 -m unexpected"))
+                with self.assertRaisesRegex(verify_package.PackageVerificationError, "launcher differs"):
+                    verify_package._verify_launchers(installed)
+            with self.subTest(launcher=relative, mutation="lost arguments"):
+                path.write_bytes(original.replace(b' "$@"', b""))
+                with self.assertRaisesRegex(verify_package.PackageVerificationError, "launcher differs"):
+                    verify_package._verify_launchers(installed)
+            with self.subTest(launcher=relative, mutation="missing"):
+                path.unlink()
+                with self.assertRaisesRegex(verify_package.PackageVerificationError, "launcher is missing"):
+                    verify_package._verify_launchers(installed)
+            path.write_bytes(original)
+            path.chmod(0o755)
+
+    @unittest.skipUnless(os.name == "posix", "Unix executable permissions require a POSIX host")
+    def test_launcher_without_executable_permissions_is_rejected(self):
+        installed = self.root / "permission-fixture"
+        self._write_reviewed_support_files(installed)
+        (installed / "usr/bin/pm0-doctor").chmod(0o644)
+        with self.assertRaisesRegex(verify_package.PackageVerificationError, "launcher permissions"):
+            verify_package._verify_launchers(installed)
+
+    def test_launchers_reject_symbolic_links_even_with_matching_bytes(self):
+        installed = self.root / "symlink-fixture"
+        self._write_reviewed_support_files(installed)
+        launcher = installed / "usr/bin/pm0-doctor"
+        original = installed / "original-launcher"
+        original.write_bytes(launcher.read_bytes())
+        launcher.unlink()
+        launcher.symlink_to(original)
+        with self.assertRaisesRegex(verify_package.PackageVerificationError, "launcher is missing or a symbolic link"):
+            verify_package._verify_launchers(installed)
+
+    def test_offline_readme_credits_and_guide_require_exact_inventory_and_bytes(self):
+        installed = self.root / "documentation-fixture"
+        self._write_reviewed_support_files(installed)
+        doc = installed / "usr/share/doc/pm0"
+        hashes = verify_package._verify_offline_documentation(installed)
+        self.assertEqual(hashes["README.md"], verify_package._digest(verify_package.ROOT / "README.md"))
+        guide = next(name for name in hashes if name.startswith("guide/"))
+        screenshot = next(name for name in hashes if name.startswith("screenshots/"))
+        for relative in ("README.md", "NOTICE.md", "copyright", "LICENSE", guide, screenshot,
+                         "vendor/pyamiibo-0.2/LICENSE.txt", "vendor/pyamiibo-0.2/PM0-PROVENANCE.md"):
+            path = doc / relative
+            original = path.read_bytes()
+            with self.subTest(document=relative, mutation="changed"):
+                path.write_bytes(original + b"\nUnreviewed change\n")
+                with self.assertRaisesRegex(verify_package.PackageVerificationError, "documentation differs from source"):
+                    verify_package._verify_offline_documentation(installed)
+            with self.subTest(document=relative, mutation="missing"):
+                path.unlink()
+                with self.assertRaisesRegex(verify_package.PackageVerificationError, "documentation file inventory"):
+                    verify_package._verify_offline_documentation(installed)
+            path.write_bytes(original)
+        (doc / "unreviewed.md").write_text("This was not in the reviewed source.")
+        with self.assertRaisesRegex(verify_package.PackageVerificationError, "documentation file inventory"):
+            verify_package._verify_offline_documentation(installed)
+
+    def test_offline_docs_alias_requires_exact_relative_target(self):
+        installed = self.root / "alias-fixture"
+        self._write_reviewed_support_files(installed)
+        doc = installed / "usr/share/doc/pm0"
+        alias = doc / "docs"
+        alias.unlink()
+        with self.assertRaisesRegex(verify_package.PackageVerificationError, "documentation alias differs"):
+            verify_package._verify_offline_documentation(installed)
+        for target in ("screenshots", str(doc / "guide")):
+            with self.subTest(target=target):
+                alias.symlink_to(target, target_is_directory=True)
+                with self.assertRaisesRegex(verify_package.PackageVerificationError, "documentation alias differs"):
+                    verify_package._verify_offline_documentation(installed)
+                alias.unlink()
+        alias.mkdir()
+        with self.assertRaisesRegex(verify_package.PackageVerificationError, "documentation alias differs"):
+            verify_package._verify_offline_documentation(installed)
+
+    def test_offline_guide_rejects_symlinked_files(self):
+        installed = self.root / "guide-symlink-fixture"
+        self._write_reviewed_support_files(installed)
+        guide = installed / "usr/share/doc/pm0/guide"
+        document = next(path for path in guide.rglob("*") if path.is_file())
+        original = installed / "outside-guide.md"
+        original.write_bytes(document.read_bytes())
+        document.unlink()
+        document.symlink_to(original)
+        with self.assertRaisesRegex(verify_package.PackageVerificationError, "documentation contains a symbolic link"):
+            verify_package._verify_offline_documentation(installed)
+
     def test_new_package_requires_both_generated_lua_modules(self):
         from pm0.updater import GENERATED_LUA_MODULES
 
@@ -148,6 +272,7 @@ class PackageProvenanceTests(unittest.TestCase):
                 shutil.copy2(verify_package.ROOT / "packaging/pm0.rules", rules)
                 if alter_rules:
                     rules.write_bytes(b"altered rules")
+                self._write_reviewed_support_files(extracted)
                 return subprocess.CompletedProcess(argv, 0, "", "")
             return run
 
@@ -159,6 +284,10 @@ class PackageProvenanceTests(unittest.TestCase):
                                              runner=extracted_runner())
             self.assertEqual(verified["upstream_sha"], SHA)
             self.assertEqual(verified["pm0_version"], __version__)
+            self.assertIn("usr/bin/pm0-doctor", verified["launcher_sha256"])
+            self.assertEqual(verified["documentation_sha256"]["README.md"],
+                             verify_package._digest(verify_package.ROOT / "README.md"))
+            self.assertEqual(verified["documentation_symlinks"], {"docs": "guide"})
             self.assertEqual(verified["package_sha256"],
                              hashlib.sha256(self.deb.read_bytes()).hexdigest())
             self.assertEqual(verified["bundle_manifest_sha256"],

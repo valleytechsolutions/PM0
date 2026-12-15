@@ -26,6 +26,9 @@ def main():
     app.render().save(out / "preview-devices.png")
     app.screen = "updates"
     app.render().save(out / "preview-updates.png")
+    app.screen = "home"
+    app._open_controls()
+    app.render().save(screenshots / "controls.png")
     app.close()
     print(out)
 
