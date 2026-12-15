@@ -22,7 +22,8 @@ from .ble_bridge import BwmBridge
 from .bwm_wifi import WifiJoinResult, WifiProcessGuard, run_bwm_wifi_join, validate_bwm_wifi_settings
 from .classic_dump import ClassicDump, inspect_classic_file
 from .iclass_dump import IclassDump, inspect_iclass_file
-from .connections import bluetooth_connection_choices, pair_blueshark, pair_bwm, scan_bluetooth
+from .connections import (automatic_bluetooth_candidates, bluetooth_connection_choices,
+                          connect_bluetooth, pair_blueshark, pair_bwm, scan_bluetooth)
 from .field_session import FieldSession
 from .key_activity import KeyActivity, KeyActivitySnapshot
 from .keys import Key, navigation
@@ -191,6 +192,9 @@ class App:
             raise ValueError("At least one local bundle folder is required")
         self.endpoints = load_endpoints(self.config)
         self.scanned = []
+        self.bluetooth_candidates = []
+        self.bluetooth_target = None
+        self._bluetooth_cancel = threading.Event()
         self.connections: list[Connection] = []
         self.active: Connection | None = None
         self.menu_index = 0
@@ -364,6 +368,7 @@ class App:
         self.key_row = 0
 
     def close(self) -> None:
+        self._bluetooth_cancel.set()
         self._clear_bwm_wifi_input()
         if self._bwm_wifi_guard is not None:
             self._bwm_wifi_guard.cancel()
@@ -689,6 +694,29 @@ class App:
         self._show_output("Bluetooth scan", "Scanning for BlueShark and PM5 BWM…")
         self._task("bluetooth", scan_bluetooth)
 
+    def _auto_bluetooth(self) -> None:
+        if self.busy:
+            return
+        if not self.client:
+            self._show_output("Bluetooth unavailable", "Install an upstream client first.", back="devices")
+            return
+        self._close_terminal()
+        self._stop_bridge()
+        self._bluetooth_cancel.clear()
+        self.bluetooth_target = None
+        self._show_output("Connect Bluetooth", "Turn on BlueShark BTpower or the PM5 BWM. Searching nearby devices…", back="devices")
+        self._task("bluetooth_auto_scan", lambda: automatic_bluetooth_candidates(scan_bluetooth(25, fresh_only=True)))
+
+    def _connect_bluetooth(self, device, code: str | None = None) -> None:
+        if self.busy or self._bluetooth_cancel.is_set():
+            return
+        self.bluetooth_target = device
+        self._show_output("Connect Bluetooth", f"Connecting to {device.name}…", back="devices")
+        client = self.client
+        self._task("bluetooth_connect", lambda: connect_bluetooth(
+            client, device, code=code, cancelled=self._bluetooth_cancel.is_set,
+            progress=lambda message: self.results.put(("bluetooth_progress", message, None))))
+
     def _stop_bridge(self) -> None:
         bridge = self.bridge
         if bridge is None:
@@ -921,9 +949,26 @@ class App:
         try:
             while True:
                 kind, value, error = self.results.get_nowait()
+                if kind in {"bluetooth_progress", "bluetooth_auto_scan", "bluetooth_connect"}:
+                    if self._bluetooth_cancel.is_set():
+                        if kind != "bluetooth_progress":
+                            self.busy = False
+                        continue
+                    if kind == "bluetooth_progress":
+                        self._show_output("Connect Bluetooth", value, back="devices")
+                        changed = True
+                        continue
                 self.busy = False
                 changed = True
                 if error:
+                    if kind == "bluetooth_connect":
+                        self.active = None
+                        hint = ("Enter to use a custom BlueShark PIN; Esc returns to Connections."
+                                if self.bluetooth_target.transport_hint == "bt" else
+                                "If BWM pairing is enabled, Enter to enter its passkey. Otherwise check power and retry. Esc returns.")
+                        self._show_output("Bluetooth not connected", error + "\n\n" + hint,
+                                          back="devices", screen="bluetooth_retry")
+                        continue
                     if kind == "bwm_wifi_join":
                         if self._bwm_wifi_guard is not None:
                             self._bwm_wifi_guard.cancel()
@@ -943,7 +988,7 @@ class App:
                             "flash_progress" if kind.startswith("flash_reconnect") else
                             "flash" if kind.startswith("flash_") else
                             "updates" if kind in {"update", "activate"} else
-                            "devices" if kind in {"bluetooth", "pair", "pair_bwm", "bridge_start"} else "home")
+                            "devices" if kind in {"bluetooth", "bluetooth_auto_scan", "pair", "pair_bwm", "bridge_start"} else "home")
                     self._show_output(kind.replace("_", " ").title(), error, back=back)
                 elif kind == "catalog":
                     self.catalog = value
@@ -964,6 +1009,24 @@ class App:
                                   if isinstance(value, WifiJoinResult) and value.timed_out else
                                   "BWM Wi-Fi did not confirm an address. Check the PM5 link and Wi-Fi status.")
                         self._show_output("BWM Wi-Fi not confirmed", detail, back="workflow_detail")
+                elif kind == "bluetooth_auto_scan":
+                    self.bluetooth_candidates = value
+                    self.scanned = value
+                    self.refresh()
+                    if len(value) == 1:
+                        self._connect_bluetooth(value[0])
+                    elif value:
+                        self._screen("bluetooth_choose")
+                    else:
+                        self._show_output("No Proxmark found", "Turn on BlueShark BTpower or PM5 Bluetooth, move it nearby, then try Connect Bluetooth again. Renamed modules are available through Scan Bluetooth or Add endpoint.", back="devices")
+                elif kind == "bluetooth_connect":
+                    endpoint = value.connection.port
+                    if endpoint not in self.endpoints:
+                        self.endpoints.append(endpoint)
+                        save_endpoints(self.config, self.endpoints)
+                    self.refresh()
+                    self.active = value.connection
+                    self._show_output("Bluetooth connected", f"{value.connection.label}\nLive hardware identity verified.\n\nOpen Console or All commands to use your Proxmark. This connection works without Internet access.", back="home")
                 elif kind == "bluetooth":
                     self.scanned = value
                     self.refresh()
@@ -1578,7 +1641,7 @@ class App:
                 item = MENU[self.menu_index]
                 if item == "Connections":
                     self.refresh()
-                    self._screen("devices")
+                    self._screen("devices", len(self.connections))
                 elif item == "All commands":
                     self._open_catalog()
                 elif item == "Console":
@@ -1653,6 +1716,22 @@ class App:
                 self.entry = APDU_TEMPLATES[self.apdu_template_index].apdu_hex
                 self.entry_kind = "apdu"
                 self._screen("entry_apdu")
+        elif self.screen == "bluetooth_choose":
+            if key == "ESC":
+                self._screen("devices")
+            elif key == "UP":
+                self.row_index = (self.row_index - 1) % len(self.bluetooth_candidates)
+            elif key == "DOWN":
+                self.row_index = (self.row_index + 1) % len(self.bluetooth_candidates)
+            elif key == "ENTER":
+                self._connect_bluetooth(self.bluetooth_candidates[self.row_index])
+        elif self.screen == "bluetooth_retry":
+            if key == "ESC":
+                self._screen("devices")
+            elif key == "ENTER" and self.bluetooth_target:
+                self.entry = "1234" if self.bluetooth_target.transport_hint == "bt" else "123456"
+                self.entry_kind = "bluetooth_code"
+                self._screen("entry_pin")
         elif self.screen == "devices":
             options = self._device_options()
             if key == "ESC":
@@ -1679,6 +1758,8 @@ class App:
                             self.endpoints.append(selected.port)
                             save_endpoints(self.config, self.endpoints)
                         self._screen("home")
+                elif options[self.row_index] == "Connect Bluetooth":
+                    self._auto_bluetooth()
                 elif options[self.row_index] == "Scan Bluetooth":
                     self._scan_bluetooth()
                 elif options[self.row_index] == "Refresh USB":
@@ -1691,6 +1772,8 @@ class App:
                 else:
                     self.entry, self.entry_kind = "", "endpoint"
                     self._screen("entry_endpoint")
+            elif key.char.lower() == "c":
+                self._auto_bluetooth()
             elif key.char.lower() == "p" and self.row_index < len(self.connections):
                 selected = self.connections[self.row_index]
                 if selected.kind == "ble":
@@ -2135,7 +2218,9 @@ class App:
                 self._clear_bwm_wifi_input()
                 self._screen("workflow_detail")
                 return
-            target = {"search": "catalog", "pin": "devices", "bwm_passkey": "devices",
+            if self.entry_kind == "bluetooth_code":
+                self.entry = ""
+            target = {"search": "catalog", "pin": "devices", "bwm_passkey": "devices", "bluetooth_code": "devices",
                       "endpoint": "devices", "command": self.entry_back,
                       "workflow_command": self.workflow_return_screen,
                       "apdu": "apdu"}.get(self.entry_kind, "home")
@@ -2189,6 +2274,10 @@ class App:
                     self._screen("home")
                 except (TypeError, ValueError) as exc:
                     self._show_output("Invalid endpoint", str(exc), back="devices")
+            elif self.entry_kind == "bluetooth_code":
+                self.entry = ""
+                if self.bluetooth_target:
+                    self._connect_bluetooth(self.bluetooth_target, value)
             elif self.entry_kind in {"pin", "bwm_passkey"}:
                 address = self.pending_pair_address
                 if not address:
@@ -2231,7 +2320,7 @@ class App:
             self.entry += key.char
 
     def _device_options(self) -> list[str]:
-        return [item.label for item in self.connections] + ["Refresh USB", "Scan Bluetooth", "Add endpoint", "Use offline console"]
+        return [item.label for item in self.connections] + ["Connect Bluetooth", "Refresh USB", "Scan Bluetooth", "Add endpoint", "Use offline console"]
 
     def _key_workflow_options(self) -> list[tuple[str, str | None]]:
         options: list[tuple[str, str | None]] = []
@@ -2434,13 +2523,19 @@ class App:
             lines.extend(snapshot.lines if snapshot is not None else ("No output yet",))
             self._text_lines(draw, _wrap(draw, "\n".join(lines), 300), top=47, visible=8)
             self._footer(draw, "Enter another  S save  Esc raw")
+        elif self.screen == "bluetooth_choose":
+            self._title(draw, "Choose your Proxmark")
+            labels = [f"{'BlueShark' if item.transport_hint == 'bt' else 'PM5 BWM'} · {item.address[-5:]}"
+                      for item in self.bluetooth_candidates]
+            self._list(draw, labels, self.row_index, top=47, row_height=20, visible=5)
+            self._footer(draw, "Enter connect  Esc back")
         elif self.screen == "devices":
             self._title(draw, "Connections")
             self._list(draw, self._device_options(), self.row_index, top=47, row_height=20, visible=5)
             selected = self.connections[self.row_index] if self.row_index < len(self.connections) else None
             self._footer(draw, "Enter select  P pair  B bridge" if selected and selected.kind == "ble"
                          else "Enter select  B stop bridge" if selected and selected.kind == "bridge"
-                         else "Enter select  I info  D remove")
+                         else "C connect BT  Enter select")
         elif self.screen == "catalog":
             self._title(draw, f"Commands {len(self.catalog_entries)}" + (f" · {self.catalog_query}" if self.catalog_query else ""))
             names = [item.path if item.kind == "command" else f"{item.kind}: {item.path}" for item in self.catalog_entries]
@@ -2650,7 +2745,7 @@ class App:
             self._list(draw, [item.label for item in self.verify_connections], self.row_index,
                        top=47, row_height=20, visible=5)
             self._footer(draw, "Confirm same device  Enter probe")
-        elif self.screen in {"flash_confirm", "flash_progress", "flash_verify_pending", "flash_same_device_confirm", "flash_start_same_device_confirm", "flash_wireless_prior_confirm", "offline_activate_confirm", "workflow_confirm", "tag_verify_confirm", "bwm_wifi_confirm", "bwm_wifi_result", "output"}:
+        elif self.screen in {"bluetooth_retry", "flash_confirm", "flash_progress", "flash_verify_pending", "flash_same_device_confirm", "flash_start_same_device_confirm", "flash_wireless_prior_confirm", "offline_activate_confirm", "workflow_confirm", "tag_verify_confirm", "bwm_wifi_confirm", "bwm_wifi_result", "output"}:
             self._title(draw, self.output_title)
             self._text_lines(draw, self.output_lines, top=48, visible=8)
             footer = "Up/Down review  Enter next/flash" if self.screen == "flash_confirm" else (
@@ -2667,6 +2762,7 @@ class App:
                 "Enter readback  Esc cancel" if self.screen == "tag_verify_confirm" else
                 "Enter yes  Esc cancel" if self.screen == "flash_wireless_prior_confirm" else
                 "Enter select  Esc cancel" if self.screen == "offline_activate_confirm" else
+                "Enter pairing code  Esc back" if self.screen == "bluetooth_retry" else
                 "Please wait  Up/Down scroll" if self.screen == "output" and self.busy else
                 "Up/Down scroll  Esc back")
             self._footer(draw, footer)
@@ -2722,12 +2818,12 @@ class App:
             self._footer(draw, "Enter apply  Esc back")
         elif self.screen.startswith("entry_"):
             title = {"search": "Search commands", "endpoint": "Add endpoint", "pin": "BlueShark PIN",
-                     "bwm_passkey": "BWM BLE passkey", "command": "Exact command",
+                     "bwm_passkey": "BWM BLE passkey", "bluetooth_code": "Bluetooth pairing code", "command": "Exact command",
                      "workflow_command": "Workflow command", "apdu": "APDU hex",
                      "bwm_wifi_ssid": "BWM Wi-Fi network", "bwm_wifi_password": "BWM Wi-Fi password"}.get(self.entry_kind, "Input")
             self._title(draw, title)
             hint = {"endpoint": "bt:MAC · ble:MAC · tcp:IP:PORT", "pin": "Default PIN: 1234",
-                    "bwm_passkey": "Six digits; factory key: 123456",
+                    "bwm_passkey": "Six digits; factory key: 123456", "bluetooth_code": "Enter the module PIN or passkey",
                     "command": "Edit arguments, then Enter",
                     "workflow_command": "Fill required value, then Enter",
                     "apdu": "Hex bytes only · selects card · RF off after",
@@ -2735,7 +2831,7 @@ class App:
                     "bwm_wifi_password": "Masked · 8–63 ASCII · blank for open Wi-Fi"}.get(self.entry_kind, "")
             draw.text((8, 50), _fit(draw, hint, 303, SMALL), font=SMALL, fill=t.muted)
             draw.rounded_rectangle((5, 68, 315, 135), radius=4, fill=t.panel)
-            visible_entry = "*" * len(self.entry) if self.entry_kind == "bwm_wifi_password" else self.entry
+            visible_entry = "*" * len(self.entry) if self.entry_kind in {"bwm_wifi_password", "bluetooth_code"} else self.entry
             lines = _wrap(draw, visible_entry + "▌", 295, FONT)
             for index, line in enumerate(lines[-3:]):
                 draw.text((11, 75 + 17 * index), line, font=FONT, fill=t.text)

@@ -33,13 +33,22 @@ complete the on-screen flash workflow, later firmware updates, bootrom writes,
 BlueShark, PM5/BWM, or recovery acceptance below. The separate smartcard module
 still reported v4.42 as outdated and was not updated by this operation.
 
+A separate smartcard-module update on the same date used the SHA-512-verified
+`sim024.bin` from that bundle. The updater reported successful write/readback,
+but `hw status` could not read the module version, including after a full power
+cycle. The official `sim014.bin` from RRG revision
+`7bdd6760a2950a5fdc99126f515c567570c4aade` was restored after verifying its upstream
+SHA-512 sidecar; `hw status` again reported v4.42. The latest smartcard-module
+update is **not accepted** on this unit. Its main RDV4 OS remains at the updated
+revision above. Do not equate an updater success message with a working module.
+
 ## Environment and installation
 
 - [ ] On the stock Cardputer Zero, record `cat /etc/os-release`,
   `dpkg --print-architecture`, `python3 --version`, and `df -h /`.
   Copy the package and its `.sha256` file to the device and run
-  `sha256sum -c pm0_0.1.23_arm64.deb.sha256` before installation.
-  Run `sudo apt install --simulate --no-remove ./pm0_0.1.23_arm64.deb`; confirm that its
+  `sha256sum -c pm0_0.1.24_arm64.deb.sha256` before installation.
+  Run `sudo apt install --simulate --no-remove ./pm0_0.1.24_arm64.deb`; confirm that its
   dependencies resolve and that no unrelated packages would be removed. Save
   the output. CI simulates installation on Debian Trixie ARM64, which does not
   prove resolution on the device's exact stock image.
@@ -196,6 +205,13 @@ still reported v4.42 as outdated and was not updated by this operation.
 
 ## RDV4.01 and BlueShark
 
+- [ ] In Connections, use **Connect Bluetooth** or C. With one nearby named
+  BlueShark, verify scan, pairing, live hardware verification, and endpoint
+  saving complete without entering an address. With both BlueShark and BWM
+  advertising, verify PM0 asks which one to connect. An unrelated HC-05 or a
+  stale cached device must not be selected automatically. Check a changed PIN,
+  unavailable adapter, weak signal, and failed live identity without a false
+  Connected result. Verify the same flow works without Internet access.
 - [ ] With the RDV4.01 connected by USB, record the USB port and the live
   `hw version` and `hw status` output. Confirm PM0 identifies the RDV4 platform
   from the live version response before offering the RDV4 firmware profile.

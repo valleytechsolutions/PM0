@@ -15,7 +15,7 @@ from pm0.app import App, FLASH_CHOICES, HEIGHT, MENU, WIDTH, load_endpoints
 from pm0.backend import BluetoothDevice, Connection
 from pm0.bwm_wifi import WifiJoinResult
 from pm0.catalog import Catalog, CommandEntry
-from pm0.connections import PairingResult
+from pm0.connections import BluetoothLink, PairingResult
 from pm0.flash import FlashEvent
 from pm0.keys import Key
 from pm0.terminal import TerminalEvent, TerminalScreen
@@ -336,7 +336,7 @@ class AppTests(unittest.TestCase):
     def test_saved_endpoint_add_and_remove(self):
         self.app.handle(Key("ENTER"))
         self.assertEqual(self.app.screen, "devices")
-        self.app.row_index = len(self.app.connections) + 2
+        self.app.row_index = self.app._device_options().index("Add endpoint")
         self.app.handle(Key("ENTER"))
         self.assertEqual(self.app.screen, "entry_endpoint")
         self.app.entry = "tcp:192.168.1.50"
@@ -357,7 +357,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.app.active.port, "/dev/ttyACM0")
 
         self.app.screen = "devices"
-        self.app.row_index = len(self.app.connections) + 3
+        self.app.row_index = self.app._device_options().index("Use offline console")
         self.app.handle(Key("ENTER"))
         self.assertIsNone(self.app.active)
         self.assertEqual(self.app.screen, "home")
@@ -376,7 +376,7 @@ class AppTests(unittest.TestCase):
 
     def test_invalid_endpoint_explains_error(self):
         self.app.handle(Key("ENTER"))
-        self.app.row_index = len(self.app.connections) + 2
+        self.app.row_index = self.app._device_options().index("Add endpoint")
         self.app.handle(Key("ENTER"))
         self.app.entry = "ssh:host"
         self.app.handle(Key("ENTER"))
@@ -390,6 +390,78 @@ class AppTests(unittest.TestCase):
         self.app.handle(Key("ENTER"))
         self.assertEqual(self.app.screen, "entry_pin")
         self.assertEqual(self.app.pending_pair_address, "AA:BB:CC:DD:EE:FF")
+
+    def test_connections_focuses_automatic_bluetooth_setup(self):
+        self.app.handle(Key("ENTER"))
+        self.assertEqual(self.app._device_options()[self.app.row_index], "Connect Bluetooth")
+        self.app.client = Path("/client")
+        with patch.object(self.app, "_task") as task:
+            self.app.handle(Key("ENTER"))
+        self.assertEqual(task.call_args.args[0], "bluetooth_auto_scan")
+
+    def test_one_fresh_product_connects_without_another_selection(self):
+        device = BluetoothDevice("01:23:45:67:89:AB", "PM3_RDV4.0", "bt", False)
+        self.app.results.put(("bluetooth_auto_scan", [device], None))
+        with patch.object(self.app, "_connect_bluetooth") as connect:
+            self.app.tick()
+        connect.assert_called_once_with(device)
+        self.assertEqual(load_endpoints(self.config), [])
+
+    def test_multiple_nearby_proxmarks_require_a_selection(self):
+        first = BluetoothDevice("01:23:45:67:89:AB", "BlueShark", "bt", False)
+        second = BluetoothDevice("AA:BB:CC:DD:EE:FF", "PM5 BWM", "ble", False)
+        self.app.results.put(("bluetooth_auto_scan", [first, second], None))
+        with patch.object(self.app, "_connect_bluetooth") as connect:
+            self.app.tick()
+            connect.assert_not_called()
+            self.assertEqual(self.app.screen, "bluetooth_choose")
+            self.app.handle(Key("DOWN"))
+            self.app.handle(Key("ENTER"))
+        connect.assert_called_once_with(second)
+        self.assertEqual(self.app.render().size, (WIDTH, HEIGHT))
+
+    def test_no_bluetooth_product_is_a_helpful_non_connection(self):
+        self.app.results.put(("bluetooth_auto_scan", [], None))
+        self.app.tick()
+        self.assertEqual(self.app.output_title, "No Proxmark found")
+        self.assertEqual(load_endpoints(self.config), [])
+
+    def test_only_verified_bluetooth_result_is_saved_and_selected(self):
+        link = BluetoothLink(Connection("BlueShark · RDV4", "bt:01:23:45:67:89:AB", "bt"), "rdv4", "device.... PM3 RDV4")
+        self.app.results.put(("bluetooth_connect", link, None))
+        self.app.tick()
+        self.assertEqual(self.app.active, link.connection)
+        self.assertEqual(load_endpoints(self.config), [link.connection.port])
+        self.assertEqual(self.app.output_title, "Bluetooth connected")
+
+    def test_failed_connection_offers_code_retry_without_saving_endpoint(self):
+        self.app.bluetooth_target = BluetoothDevice("01:23:45:67:89:AB", "BlueShark", "bt", False)
+        self.app.results.put(("bluetooth_connect", None, "Pairing failed"))
+        self.app.tick()
+        self.assertIsNone(self.app.active)
+        self.assertEqual(load_endpoints(self.config), [])
+        self.assertEqual(self.app.screen, "bluetooth_retry")
+        self.app.handle(Key("ENTER"))
+        self.app.entry = "482913"
+        with patch.object(ImageDraw.ImageDraw, "text", autospec=True) as draw:
+            self.app.render()
+        self.assertNotIn("482913", " ".join(str(call.args[2]) for call in draw.call_args_list))
+        with patch.object(self.app, "_connect_bluetooth") as connect:
+            self.app.handle(Key("ENTER"))
+        self.assertEqual(connect.call_args.args[1], "482913")
+        self.assertEqual(self.app.entry, "")
+
+    def test_progress_keeps_worker_busy_and_close_discards_late_success(self):
+        self.app.busy = True
+        self.app.results.put(("bluetooth_progress", "Pairing…", None))
+        self.app.tick()
+        self.assertTrue(self.app.busy)
+        self.app.close()
+        link = BluetoothLink(Connection("BlueShark", "bt:01:23:45:67:89:AB", "bt"), "rdv4", "")
+        self.app.results.put(("bluetooth_connect", link, None))
+        self.app.tick()
+        self.assertEqual(load_endpoints(self.config), [])
+        self.assertIsNone(self.app.active)
 
     def test_renamed_scan_result_requires_explicit_bt_or_ble_selection(self):
         address = "01:23:45:67:89:AB"

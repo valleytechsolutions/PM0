@@ -6,7 +6,7 @@ This is a public source preview. PM0 has launched offline on a stock Cardputer Z
 
 ## What the app does
 
-- **Connections:** find USB serial candidates, select one explicitly, inspect USB identity and access, scan nearby BlueShark or BWM modules, pair a BlueShark with its PIN, bond a pairing-protected BWM with its six-digit BLE passkey, or enter an upstream `bt:`, `ble:`, `tcp:`, or `udp:` endpoint. Use offline console clears the selection. An optional BWM bridge fallback runs the exact upstream Bleak utility and exposes only a temporary loopback TCP endpoint. PM0 retires the BWM bridge if its BLE writer reports an error. USB descriptors are hints, not proof of a firmware model.
+- **Connections:** open **Connect Bluetooth** (or press C in Connections) to scan for BlueShark and PM5/BWM. A single freshly discovered product is selected automatically; multiple matches open a short chooser. BlueShark uses its factory PIN once, with a custom-PIN retry when needed. BWM tries its normal open BLE mode first and offers passkey pairing if needed. PM0 saves the automatic connection only after a live `hw version` identifies the matching hardware. This needs no Internet connection. Manual scanning, pairing, USB selection, and exact `bt:`, `ble:`, `tcp:`, or `udp:` endpoints remain available for renamed devices. Use offline console clears the selection. An optional BWM bridge fallback runs the upstream Bleak utility through a temporary loopback TCP endpoint. USB descriptors and Bluetooth names are discovery hints, not proof of a firmware model.
 - **All commands:** browse every command and script from the exact upstream revision in the installed bundle, or search names, summaries, and full option help without hiding later matches. The tested `c2bde38b3087` master bundle indexes 1,141 executable commands and 130 script files, including nested scripts, with no missing full-help entries. Select a command to see help, edit its arguments, and send the exact command line. Script entries include static Python dependency hints; [the script audit](docs/SCRIPTS.md) records execution limits and the public redistribution review.
 - **Console and graphics:** run the upstream client online or offline in a persistent terminal with live output, completion, history, keyboard editing, and interrupt support. A local graphics bridge displays upstream graph and picture output on the 320 × 170 screen; graph view has pan and zoom. Key commands launched from All commands or the Key activity picker open a live view of keys explicitly reported by upstream, with their sector and source; Esc returns to the raw console.
 - **Field workflows:** choose from 64 guides grouped as Identify, Read and save, Capture, Write, Emulate, and Advanced. They cover LF tag discovery, ISO14443-A, Classic, Ultralight, DESFire, and iCLASS reading, NDEF, HF/LF capture, saved sample and trace loading, offline buffer decoding, key recovery, LF cloning and emulation, HID reader testing, APDU exchange, EMV reading, offline Classic dump viewing, magic Classic card inspection, dump, load, and UID changes, plus PM5 BWM status, capacity, and Wi-Fi setup. Most guides show an exact command from the pinned RRG client and let you edit its arguments; the BWM Wi-Fi guide uses a masked password screen and a private client session. Writes, simulation, and active reader tests require a second on-device confirmation. A field activity screen retains bounded raw output for inspection and saves it only when requested; `trace save` and `data save` are separate upstream commands for binary trace and sample data. These guides adapt useful Proxmark/NFC workflow ideas in [RaspyJack](docs/RASPYJACK.md). Their device behavior still needs physical acceptance.
@@ -59,11 +59,11 @@ python3 tools/build_deb.py --compression gzip \
   --bundle /path/to/pm0-bundle-<upstream-sha>-arm64.tar.gz
 ```
 
-For this checkout, the output is `build/pm0_0.1.23_arm64.deb`. Verify its SHA-256 sidecar, then sideload the locally built package onto the Cardputer Zero and install it:
+For this checkout, the output is `build/pm0_0.1.24_arm64.deb`. Verify its SHA-256 sidecar, then sideload the locally built package onto the Cardputer Zero and install it:
 
 ```sh
-sha256sum -c pm0_0.1.23_arm64.deb.sha256
-sudo apt install --no-remove ./pm0_0.1.23_arm64.deb
+sha256sum -c pm0_0.1.24_arm64.deb.sha256
+sudo apt install --no-remove ./pm0_0.1.24_arm64.deb
 sudo udevadm control --reload-rules
 ```
 
