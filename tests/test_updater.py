@@ -12,12 +12,14 @@ import unittest
 from unittest import mock
 
 from pm0 import updater
+from pm0.catalog import Catalog, CommandEntry, load_catalog
 
 
 SHA = "a" * 40
 
 
-def make_bundle(folder: Path, *, sha: str = SHA, catalog: bytes = b"{}") -> Path:
+def make_bundle(folder: Path, *, sha: str = SHA, catalog: bytes = b"{}",
+                generated_lua: bool = False) -> Path:
     root = folder / "payload"
     bwm = b"bwm"
     files = {"client/proxmark3": b"#!/bin/sh\nexit 0\n", "pm0-catalog.json": catalog,
@@ -35,6 +37,10 @@ def make_bundle(folder: Path, *, sha: str = SHA, catalog: bytes = b"{}") -> Path
     profiles["pm5"]["bwm"] = updater.BWM_IMAGE
     profiles["pm5"]["bwm_sha512"] = updater.BWM_SHA512
     profiles["pm5"]["recovery"] = updater.PM5_RECOVERY_IMAGE
+    if generated_lua:
+        for target, generator, input_name in updater.GENERATED_LUA_MODULES:
+            for name in (target, generator, input_name):
+                files[name] = name.encode("utf-8")
     for name, body in files.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -52,6 +58,17 @@ def make_bundle(folder: Path, *, sha: str = SHA, catalog: bytes = b"{}") -> Path
         "profiles": profiles,
         "files": {name: hashlib.sha256(body).hexdigest() for name, body in files.items()},
     }
+    if generated_lua:
+        manifest["generated_lua"] = {
+            target: {
+                "generator": generator,
+                "generator_sha256": manifest["files"][generator],
+                "input": input_name,
+                "input_sha256": manifest["files"][input_name],
+                "sha256": manifest["files"][target],
+            }
+            for target, generator, input_name in updater.GENERATED_LUA_MODULES
+        }
     (root / updater.MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
     archive = folder / f"pm0-bundle-{sha}-arm64.tar.gz"
     with tarfile.open(archive, "w:gz") as tar:
@@ -63,6 +80,90 @@ def make_bundle(folder: Path, *, sha: str = SHA, catalog: bytes = b"{}") -> Path
 
 
 class UpdaterTests(unittest.TestCase):
+    def test_final_catalog_indexes_every_staged_script_before_manifest_hashing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stage = Path(temp)
+            original_files = [(stage / f"client/luascripts/base_{i:03}.lua", f"base_{i:03}.lua")
+                              for i in range(124)]
+            additions = [(stage / "client/pyscripts/_pm0_graphics.py", "_pm0_graphics.py")]
+            additions += [(stage / f"client/pyscripts/amiibo/{name}.py", f"amiibo/{name}.py")
+                          for name in ("__init__", "cli", "crypto", "keys", "ntag")]
+            files = original_files + additions
+            for path, _ in files:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("pass", encoding="utf-8")
+            command = CommandEntry("help", "Help", "help\navailable offline: yes")
+            original = Catalog((command, *(CommandEntry(name, "Script", "script run", "script", None, path)
+                                         for path, name in original_files)))
+            cached = stage / updater.CATALOG
+            original.save(cached, stage)
+            before = cached.read_bytes()
+            rebuilt = Catalog((command, *(CommandEntry(
+                name, "Script", "script run", "script", None, path)
+                for path, name in files)))
+            with mock.patch("pm0.catalog.build_catalog", return_value=rebuilt) as build:
+                updater._finalize_catalog(stage, "master")
+            build.assert_called_once_with(stage / "client/proxmark3", stage)
+            final = load_catalog(cached, stage)
+            self.assertNotEqual(before, cached.read_bytes())
+            self.assertEqual(sum(item.kind == "script" for item in original.entries), 124)
+            self.assertEqual(sum(item.kind == "script" for item in final.entries), 130)
+            self.assertEqual({item.source_file for item in final.entries if item.kind == "script"},
+                             {path for path, _ in files})
+
+            for broken, message in (
+                (Catalog(rebuilt.entries[:-1]), "script catalog differs"),
+                (Catalog((command, CommandEntry("wrong.lua", "Script", "script run",
+                                                "script", None, files[0][0]),
+                          *rebuilt.entries[2:])), "script catalog differs"),
+                (Catalog(rebuilt.entries, ("help",)), "lacks full help"),
+                (Catalog((CommandEntry("other", "Other", "other"), *rebuilt.entries[1:])),
+                 "command catalog differs"),
+            ):
+                with self.subTest(message=message), mock.patch("pm0.catalog.build_catalog",
+                                                         return_value=broken):
+                    with self.assertRaisesRegex(updater.BundleError, message):
+                        updater._finalize_catalog(stage, "master")
+
+            with mock.patch("pm0.catalog.build_catalog",
+                            return_value=Catalog(rebuilt.entries, ("help",))):
+                updater._finalize_catalog(stage, "stable")
+            self.assertEqual(load_catalog(cached, stage).missing_fulltext, ("help",))
+            with mock.patch("pm0.catalog.build_catalog",
+                            return_value=Catalog(rebuilt.entries, tuple(f"missing_{i}" for i in range(26)))):
+                with self.assertRaisesRegex(updater.BundleError, "lacks full help"):
+                    updater._finalize_catalog(stage, "stable")
+
+    def test_generated_lua_provenance_must_match_the_file_inventory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            make_bundle(folder)
+            root = folder / "payload"
+            manifest_path = root / updater.MANIFEST
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["generated_lua"] = {}
+            for target, generator, input_name in updater.GENERATED_LUA_MODULES:
+                for name in (target, generator, input_name):
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(name.encode("utf-8"))
+                    manifest["files"][name] = hashlib.sha256(path.read_bytes()).hexdigest()
+                manifest["generated_lua"][target] = {
+                    "generator": generator,
+                    "generator_sha256": manifest["files"][generator],
+                    "input": input_name,
+                    "input_sha256": manifest["files"][input_name],
+                    "sha256": manifest["files"][target],
+                }
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertEqual(updater.load_manifest(root, verify_files=True).sha, SHA)
+
+            target = updater.GENERATED_LUA_MODULES[0][0]
+            manifest["generated_lua"][target]["input_sha256"] = "0" * 64
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(updater.BundleError, "generated Lua provenance"):
+                updater.load_manifest(root, verify_files=True)
+
     def test_legacy_rdv4_probe_requires_exact_release_and_hashed_binary(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
@@ -321,9 +422,27 @@ class UpdaterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
             archive = make_bundle(folder)
-            Path(str(archive) + ".sha256").write_text("0" * 64, encoding="ascii")
+            Path(str(archive) + ".sha256").write_text(
+                "0" * 64 + f"  {archive.name}\n", encoding="ascii")
             with self.assertRaisesRegex(updater.BundleError, "SHA-256 mismatch"):
                 updater.update(folder / "user", bundle_path=archive)
+
+    def test_local_update_rejects_unbound_or_malformed_sidecar(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            archive = make_bundle(folder)
+            sidecar = Path(str(archive) + ".sha256")
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            for body in ("", digest, digest + "  different.tar.gz\n",
+                         digest + f"  {archive.name}\n" + digest + f"  {archive.name}\n",
+                         "x" * 257):
+                with self.subTest(body=body[:20]):
+                    sidecar.write_text(body, encoding="ascii")
+                    with self.assertRaises(updater.BundleError):
+                        updater.update(folder / "user", bundle_path=archive)
+                    self.assertFalse((folder / "user" / "versions").exists())
+            sidecar.write_text(digest + f" *{archive.name}\n", encoding="ascii")
+            self.assertEqual(updater._read_sha256_sidecar(sidecar, archive.name), digest)
 
     def test_new_pm0_build_stages_immutable_candidate_at_same_upstream_sha(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -385,6 +504,27 @@ class UpdaterTests(unittest.TestCase):
             self.assertEqual(updater.update(Path("/unused")), SHA)
         remote.assert_called_once_with(ref, Path("/unused"))
         stage.assert_called_once_with(Path("/new.tar.gz"), Path("/unused"), expected_sha=SHA)
+
+    def test_online_bundle_rejects_sidecar_for_other_archive_before_download(self):
+        ref = updater.releases.SourceRef("master", SHA, "master", "Development master")
+        name = f"pm0-bundle-{SHA}-arm64.tar.gz"
+        release = {"assets": [
+            {"name": name, "browser_download_url": "https://example.test/archive"},
+            {"name": name + ".sha256", "browser_download_url": "https://example.test/digest"},
+        ]}
+
+        def download(url, destination, *, max_bytes):
+            if url != "https://example.test/digest":
+                raise AssertionError("Archive download started before validating its sidecar")
+            destination.write_text("a" * 64 + "  other.tar.gz\n", encoding="ascii")
+
+        with tempfile.TemporaryDirectory() as temp, \
+             mock.patch.object(updater, "_api_json", return_value=release), \
+             mock.patch.object(updater, "_download", side_effect=download) as fetched:
+            with self.assertRaisesRegex(updater.BundleError, "must name the selected archive"):
+                updater._remote_bundle(ref, Path(temp))
+            fetched.assert_called_once()
+            self.assertFalse((Path(temp) / "downloads" / name).exists())
 
     @unittest.skipIf(os.name != "posix", "atomic symlink replacement is POSIX-specific")
     def test_activation_of_legacy_rdv4_uses_verified_candidate_probe(self):

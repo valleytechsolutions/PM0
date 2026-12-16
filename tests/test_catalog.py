@@ -5,7 +5,9 @@ import sys
 import tempfile
 import unittest
 
-from pm0.catalog import Catalog, CommandEntry, build_catalog, catalog_from_text, load_catalog, parse_fulltext, parse_markdown
+from pm0.catalog import (Catalog, CommandEntry, build_catalog, catalog_from_text,
+                         load_catalog, load_reconciled_catalog, parse_fulltext,
+                         parse_markdown)
 
 
 FULL = (
@@ -45,6 +47,11 @@ class CatalogTests(unittest.TestCase):
             python = root / "client/pyscripts/hf_example.py"
             python.parent.mkdir(parents=True)
             python.write_text("print('hello')", encoding="utf-8")
+            helper = root / "client/pyscripts/_helper.py"
+            helper.write_text("pass", encoding="utf-8")
+            nested = root / "client/pyscripts/amiibo/__init__.py"
+            nested.parent.mkdir(parents=True)
+            nested.write_text("pass", encoding="utf-8")
             catalog = catalog_from_text(FULL, MARKDOWN, root)
             self.assertEqual(parse_markdown(MARKDOWN)["hf search"][0], False)
             self.assertIn("hf search", parse_fulltext(FULL))
@@ -53,6 +60,14 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(catalog.get("hf_example.lua").command_line, "script run hf_example.lua")
             self.assertEqual(catalog.get("hf_example.cmd").command_line, "script run hf_example.cmd")
             self.assertEqual(catalog.get("hf_example.py").command_line, "script run hf_example.py")
+            self.assertEqual(catalog.get("_helper.py").command_line, "script run _helper.py")
+            self.assertEqual(catalog.get("amiibo/__init__.py").command_line,
+                             "script run amiibo/__init__.py")
+            self.assertEqual(catalog.get("amiibo/__init__.py").script_execution, "library_only")
+            self.assertIn("no direct run action", catalog.get("amiibo/__init__.py").help_text)
+            self.assertNotIn("Run: script run", catalog.get("amiibo/__init__.py").help_text)
+            self.assertEqual(catalog.get("_helper.py").script_execution, "indexed_unverified")
+            self.assertIsNone(catalog.get("hf search").script_execution)
             self.assertEqual(catalog.search("graph")[0].path, "data plot")
 
             artifact = root / "pm0-catalog.json"
@@ -60,9 +75,90 @@ class CatalogTests(unittest.TestCase):
             loaded = load_catalog(artifact, root)
             self.assertEqual(loaded.entries, catalog.entries)
 
+    def test_known_import_only_modules_remain_indexed_but_not_runnable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scripts = root / "client/pyscripts"
+            scripts.mkdir(parents=True)
+            names = ("_pm0_graphics.py", "pm3.py", "pm3_resources.py",
+                     "amiibo/__init__.py", "amiibo/cli.py", "amiibo/crypto.py",
+                     "amiibo/keys.py", "amiibo/ntag.py")
+            for name in names:
+                path = scripts / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("pass\n", encoding="utf-8")
+            future_script = scripts / "amiibo/new_entry.py"
+            future_script.write_text("print('runnable')\n", encoding="utf-8")
+            catalog = catalog_from_text(FULL, MARKDOWN, root)
+            self.assertEqual({entry.path for entry in catalog.entries
+                              if entry.script_execution == "library_only"}, set(names))
+            self.assertEqual(catalog.get("amiibo/new_entry.py").script_execution,
+                             "indexed_unverified")
+            artifact = root / "catalog.json"
+            catalog.save(artifact, root)
+            saved = json.loads(artifact.read_text(encoding="utf-8"))
+            self.assertEqual({entry["path"] for entry in saved["entries"]
+                              if entry["script_execution"] == "library_only"}, set(names))
+            self.assertEqual(load_catalog(artifact, root), catalog)
+
     def test_rejects_empty_catalog(self):
         with self.assertRaises(ValueError):
             catalog_from_text("", "", Path("/unused"))
+
+    def test_fulltext_help_stops_before_next_category_heading(self):
+        fulltext = ("-" * 87 + "\nscript run\navailable offline: yes\n\n"
+                    "usage:\n    script run <filename>\n\n"
+                    + "=" * 87 + "\ntrace\n\n { Trace manipulation... }\n"
+                    + "-" * 87 + "\ntrace list\navailable offline: yes\n\n"
+                    "usage:\n    trace list\n")
+        entries = parse_fulltext(fulltext)
+        self.assertEqual(set(entries), {"script run", "trace list"})
+        self.assertNotIn("Trace manipulation", entries["script run"][1])
+        self.assertTrue(entries["script run"][1].endswith("script run <filename>"))
+
+    def test_reconciles_older_cached_catalog_without_rewriting_it(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scripts = root / "client/pyscripts"
+            scripts.mkdir(parents=True)
+            old = scripts / "known.py"
+            old.write_text("pass", encoding="utf-8")
+            old_helper = scripts / "pm3_resources.py"
+            old_helper.write_text("pass", encoding="utf-8")
+            (scripts / "_helper.py").write_text("pass", encoding="utf-8")
+            nested = scripts / "amiibo/__init__.py"
+            nested.parent.mkdir()
+            nested.write_text("pass", encoding="utf-8")
+            heading = "\n" + "=" * 87 + "\nnext category\n"
+            cached = Catalog((CommandEntry("script run", "Run script", "usage: script run" + heading),
+                              CommandEntry("known.py", "Known", "Cached help", "script", None, old),
+                              CommandEntry("pm3_resources.py", "Helper", "Old cached help", "script", None,
+                                           old_helper)))
+            path = root / "pm0-catalog.json"
+            cached.save(path, root)
+            # The installed c2b bundle predates library-only metadata. Its
+            # cached JSON must remain immutable while the app corrects its view.
+            legacy = json.loads(path.read_text(encoding="utf-8"))
+            next(item for item in legacy["entries"]
+                 if item["path"] == "pm3_resources.py")["script_execution"] = "indexed_unverified"
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            original = path.read_bytes()
+            result = load_reconciled_catalog(path, root)
+            self.assertEqual([item.path for item in result.entries],
+                             ["script run", "_helper.py", "amiibo/__init__.py", "known.py",
+                              "pm3_resources.py"])
+            self.assertEqual(result.get("script run").help_text, "usage: script run")
+            self.assertEqual(result.get("known.py").help_text, "Cached help")
+            self.assertIn("library/helper", result.get("_helper.py").help_text)
+            self.assertEqual(result.get("pm3_resources.py").script_execution, "library_only")
+            self.assertIn("no direct run action", result.get("pm3_resources.py").help_text)
+            self.assertNotIn("Run: script run", result.get("pm3_resources.py").help_text)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(load_reconciled_catalog(path, root), result)
+
+            old.unlink()
+            with self.assertRaisesRegex(ValueError, "missing catalog script"):
+                load_reconciled_catalog(path, root)
 
     def test_python_dependency_audit_distinguishes_import_contexts(self):
         with tempfile.TemporaryDirectory() as temp:

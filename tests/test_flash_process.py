@@ -34,11 +34,13 @@ class FlashGuardTests(unittest.TestCase):
                     "manifest_sha256": hashlib.sha256(b"{}").hexdigest(),
                     "model": "pm5", "mode": "bwm", "probe_kind": "current",
                     "port": port, "usb_serial": None, "usb_generation": None,
+                    "processor_uid": "00112233445566778899AABB",
                     "bootloader_mode": False, "legacy_capacity": None,
                 },
             }
             device = SimpleNamespace(model="pm5", probe_kind="current",
-                                     usb_serial=None, usb_generation=None)
+                                     usb_serial=None, usb_generation=None,
+                                     processor_uid="00112233445566778899AABB")
             with patch("pm0.updater.load_manifest", return_value=SimpleNamespace(client=client)), \
                  patch("pm0.flash.probe_device", return_value=device) as live, \
                  patch("pm0.flash.probe_bwm_status", return_value=SimpleNamespace(charge_percent=49)):
@@ -49,11 +51,18 @@ class FlashGuardTests(unittest.TestCase):
                  patch("pm0.flash.probe_device", return_value=replace_model(device, "rdv4")):
                 with self.assertRaisesRegex(RuntimeError, "model or protocol changed"):
                     _verify_guard(spec)
+            with patch("pm0.updater.load_manifest", return_value=SimpleNamespace(client=client)), \
+                 patch("pm0.flash.probe_device", return_value=SimpleNamespace(
+                     model="pm5", probe_kind="current", usb_serial=None,
+                     usb_generation=None, processor_uid="FFEEDDCCBBAA998877665544")):
+                with self.assertRaisesRegex(RuntimeError, "Processor Unique ID changed"):
+                    _verify_guard(spec)
 
 
 def replace_model(device, model):
     return SimpleNamespace(model=model, probe_kind=device.probe_kind,
-                           usb_serial=device.usb_serial, usb_generation=device.usb_generation)
+                           usb_serial=device.usb_serial, usb_generation=device.usb_generation,
+                           processor_uid=device.processor_uid)
 
 
 @unittest.skipUnless(os.name == "posix", "flash supervisor uses Linux PTYs")

@@ -253,7 +253,7 @@ jobs:
           for folder, suffix in [('luascripts', '.lua'), ('cmdscripts', '.cmd'), ('pyscripts', '.py')]:
               root = Path('upstream/client') / folder
               for path in root.rglob('*'):
-                  if path.is_file() and path.suffix.lower() == suffix and not path.name.startswith('_') and 'test' not in path.parts:
+                  if path.is_file() and path.suffix.lower() == suffix:
                       expected_scripts.add(path.relative_to('upstream').as_posix())
           actual_scripts = {item['source_file'] for item in scripts}
           assert actual_scripts == expected_scripts, f'script catalog differs: {len(expected_scripts ^ actual_scripts)} paths'

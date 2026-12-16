@@ -1,12 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="PM0 crown badge">
-  <rect x="16" y="16" width="480" height="480" rx="94" fill="#061b15"/>
-  <circle cx="256" cy="256" r="204" fill="none" stroke="#278c66" stroke-width="10"/>
-  <!-- Three separate finials and an arced band form an original crown. -->
-  <path d="M137 187h24l25 90h-23zM243 137h26v140h-26zM351 187h24l-26 90h-23z" fill="#20b985"/>
-  <path d="M129 247Q256 314 383 247l-23 67Q256 350 152 314z" fill="#2fe39a"/>
-  <circle cx="149" cy="175" r="20" fill="#d8ffe9"/>
-  <circle cx="256" cy="125" r="22" fill="#d8ffe9"/>
-  <circle cx="363" cy="175" r="20" fill="#d8ffe9"/>
-  <path d="M151 405v-54h28q24 0 24 23t-24 23h-28M221 405v-54l28 30 28-30v54" fill="none" stroke="#e8fff2" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
-  <ellipse cx="322" cy="378" rx="23" ry="28" fill="none" stroke="#e8fff2" stroke-width="16"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Three-point gold PM0 crown on black">
+  <rect x="8" y="8" width="495" height="495" rx="46" fill="#080808"/>
+  <rect x="17" y="17" width="477" height="477" rx="38" fill="none" stroke="#F5B72E" stroke-width="9"/>
+  <path d="M62 151 170 222 256 78 342 222 450 151 417 308H95Z" fill="#F5B72E"/>
+  <rect x="87" y="292" width="338" height="146" fill="#080808"/>
+  <rect x="102" y="311" width="308" height="113" fill="#F5B72E"/>
+  <path d="M128 329H179L199 337 208 352V370L198 385 179 391H151V407H128Z" fill="#080808"/>
+  <path d="M151 347H179L186 350 188 355V365L185 371 178 374H151Z" fill="#F5B72E"/>
+  <path d="M220 407V329H244L256 357 268 329H292V407H271V370L256 395 241 370V407Z" fill="#080808"/>
+  <ellipse cx="346.5" cy="368.5" rx="39.5" ry="40.5" fill="#080808"/>
+  <ellipse cx="346.5" cy="368.5" rx="14.5" ry="20.5" fill="#F5B72E"/>
+  <path d="M329 392 364 345" fill="none" stroke="#080808" stroke-width="10"/>
 </svg>

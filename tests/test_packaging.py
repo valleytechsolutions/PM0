@@ -7,15 +7,39 @@ import subprocess
 import tempfile
 import tomllib
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image
 
 from pm0 import __version__
-from tools.build_deb import ROOT, SCRIPT_RUNTIME_PACKAGES, _runtime_dependencies, build
+from tools.build_deb import (ROOT, SCRIPT_RUNTIME_PACKAGES, _runtime_dependencies,
+                             _staging_parent, build)
 
 
 class PackagingTests(unittest.TestCase):
+    def test_bundle_build_uses_output_volume_when_tmpfs_is_too_small(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            tiny_tmp = root / "tmp"
+            tiny_tmp.mkdir()
+            bundle = root / "bundle.tar.gz"
+            bundle.write_bytes(b"bundle")
+            output = root / "output"
+
+            def free_space(path):
+                return SimpleNamespace(free=(128 if Path(path) == tiny_tmp else 1024) * 1024 * 1024)
+
+            with patch("tools.build_deb.tempfile.gettempdir", return_value=str(tiny_tmp)), \
+                 patch("tools.build_deb.shutil.disk_usage", side_effect=free_space):
+                self.assertEqual(_staging_parent(output, bundle), output.resolve())
+                self.assertTrue(output.is_dir())
+
+            with patch("tools.build_deb.tempfile.gettempdir", return_value=str(tiny_tmp)), \
+                 patch("tools.build_deb.shutil.disk_usage", return_value=SimpleNamespace(free=128 * 1024 * 1024)):
+                with self.assertRaisesRegex(RuntimeError, "Need at least 512 MiB"):
+                    _staging_parent(output, bundle)
+
     def test_launcher_layout_and_dependencies(self):
         with tempfile.TemporaryDirectory() as temp:
             inspected = []
@@ -30,6 +54,11 @@ class PackagingTests(unittest.TestCase):
                 self.assertIn("Name=PM-Zero", (prefix / "applications/pm0.desktop").read_text())
                 self.assertTrue((prefix / "share/images/pm0.png").is_file())
                 self.assertTrue((stage / "usr/bin/pm0-update").is_file())
+                for command, module in (("pm0-doctor", "diagnostics"), ("pm0-catalog-audit", "catalog_audit")):
+                    self.assertIn(f"python3 -m pm0.{module}", (stage / f"usr/bin/{command}").read_text())
+                self.assertTrue((stage / "usr/share/doc/pm0/README.md").is_file())
+                self.assertTrue((stage / "usr/share/doc/pm0/guide/ACCEPTANCE.md").is_file())
+                self.assertTrue((stage / "usr/share/doc/pm0/packaging/icon-4096.png").is_file())
                 self.assertTrue((stage / "usr/lib/udev/rules.d/pm0.rules").is_file())
                 control = (stage / "DEBIAN/control").read_text(encoding="utf-8")
                 self.assertIn("Depends: python3 (>= 3.11), python3-pil, bluez", control)

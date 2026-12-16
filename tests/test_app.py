@@ -13,15 +13,167 @@ from PIL import ImageDraw
 
 from pm0.app import App, FLASH_CHOICES, HEIGHT, MENU, WIDTH, load_endpoints
 from pm0.backend import BluetoothDevice, Connection
+from pm0.bwm_wifi import WifiJoinResult
 from pm0.catalog import Catalog, CommandEntry
-from pm0.connections import PairingResult
+from pm0.connections import BluetoothLink, PairingResult
 from pm0.flash import FlashEvent
 from pm0.keys import Key
 from pm0.terminal import TerminalEvent, TerminalScreen
 from pm0.theme import THEMES, load_theme
+from pm0.workflows import WORKFLOWS
+
+PM5_USB = "/dev/serial/by-id/usb-proxmark5_test-if00"
 
 
 class AppTests(unittest.TestCase):
+    def _open_bwm_wifi_guide(self):
+        self.app.active = Connection("Proxmark 5", PM5_USB, "usb")
+        self.app.client = Path("/test/client/proxmark3")
+        self.app.selected_workflow = next(item for item in WORKFLOWS
+                                          if item.key == "bwm_wifi_join")
+        self.app.screen = "workflow_detail"
+        with patch.object(self.app, "_guide_available", return_value=True):
+            self.app.handle(Key("ENTER"))
+        self.assertEqual(self.app.screen, "entry_bwm_wifi_ssid")
+
+    def _fill_bwm_wifi_guide(self, secret="testpass123"):
+        self._open_bwm_wifi_guide()
+        self.app.entry = "My Home"
+        self.app.handle(Key("ENTER"))
+        self.assertEqual(self.app.screen, "entry_bwm_wifi_password")
+        self.app.entry = secret
+
+    def test_bwm_wifi_guide_requires_direct_selected_link(self):
+        workflow = next(item for item in WORKFLOWS if item.key == "bwm_wifi_join")
+        self.app.selected_workflow = workflow
+        self.app.screen = "workflow_detail"
+        self.app.active = None
+        self.app.handle(Key("ENTER"))
+        self.assertEqual(self.app.screen, "output")
+        self.assertIn("Choose a PM5 USB", self.app.output_text)
+        self.app.active = Connection("Bridge", "tcp:127.0.0.1:18888", "bridge")
+        self.app.screen = "workflow_detail"
+        self.app.handle(Key("ENTER"))
+        self.assertEqual(self.app.screen, "output")
+        self.assertIn("stable", self.app.output_title.lower())
+        self.app.active = Connection("Unstable USB", "/dev/ttyACM0", "usb")
+        self.app.screen = "workflow_detail"
+        self.app.handle(Key("ENTER"))
+        self.assertIn("/dev/serial/by-id", self.app.output_text)
+
+    def test_bwm_wifi_password_is_masked_and_cleared_on_cancel(self):
+        secret = "testpass123"
+        self._fill_bwm_wifi_guide(secret)
+        with patch.object(ImageDraw.ImageDraw, "text", autospec=True) as draw_text:
+            self.app.render()
+        visible = " ".join(call.args[2] for call in draw_text.call_args_list
+                           if isinstance(call.args[2], str))
+        self.assertNotIn(secret, visible)
+        self.assertIn("*" * len(secret), visible)
+        self.app.handle(Key("ESC"))
+        self.assertEqual(self.app.screen, "workflow_detail")
+        self.assertEqual(self.app.entry, "")
+        self.assertEqual(self.app.bwm_wifi_ssid, "")
+        self.assertIsNone(self.app._bwm_wifi_password)
+
+    def test_bwm_wifi_confirmation_and_dispatch_never_use_console_log_paths(self):
+        secret = "testpass123"
+        self._fill_bwm_wifi_guide(secret)
+        self.app.handle(Key("ENTER"))
+        self.assertEqual(self.app.screen, "bwm_wifi_confirm")
+        self.assertNotIn(secret, self.app.output_text)
+        self.assertNotIn(secret, repr(self.app.output_lines))
+        self.assertEqual(self.app.entry, "")
+        with patch.object(self.app, "_run_command") as normal_command, \
+             patch.object(self.app, "_task") as task:
+            self.app.handle(Key("ENTER"))
+        normal_command.assert_not_called()
+        self.assertEqual(task.call_args.args[0], "bwm_wifi_join")
+        self.assertIsNone(self.app._bwm_wifi_password)
+        self.assertEqual(self.app.bwm_wifi_ssid, "")
+        self.assertNotIn(secret, self.app.output_text)
+        self.assertNotIn(secret, repr(self.app.tag_notebook.records))
+        self.assertNotIn(secret, self.app._terminal_pending_echo)
+        action = task.call_args.args[1]
+        evidence = SimpleNamespace(model="pm5", port=PM5_USB,
+                                   usb_serial="PM5-123", usb_generation="1-2:7")
+        with patch("pm0.flash.probe_device", return_value=evidence) as probe, \
+             patch("pm0.app.probe_usb_identity", return_value=SimpleNamespace(serial="PM5-123")), \
+             patch("pm0.flash.usb_enumeration_generation", return_value="1-2:7"), \
+             patch("pm0.app.run_bwm_wifi_join", return_value=WifiJoinResult(True, "tcp:192.168.1.77:18888", "BWM Wi-Fi connected")) as join:
+            result = action()
+        probe.assert_called_once()
+        join.assert_called_once()
+        self.assertEqual(result.endpoint, "tcp:192.168.1.77:18888")
+
+    def test_bwm_wifi_rejects_other_device_before_private_command(self):
+        self._fill_bwm_wifi_guide()
+        self.app.handle(Key("ENTER"))
+        with patch.object(self.app, "_task") as task:
+            self.app.handle(Key("ENTER"))
+        with patch("pm0.flash.probe_device", return_value=SimpleNamespace(model="rdv4", port=PM5_USB)), \
+             patch("pm0.app.run_bwm_wifi_join") as join:
+            result = task.call_args.args[1]()
+        join.assert_not_called()
+        self.assertFalse(result.joined)
+
+    def test_bwm_wifi_rejects_usb_identity_change_before_password(self):
+        self._fill_bwm_wifi_guide()
+        self.app.handle(Key("ENTER"))
+        with patch.object(self.app, "_task") as task:
+            self.app.handle(Key("ENTER"))
+        evidence = SimpleNamespace(model="pm5", port=PM5_USB,
+                                   usb_serial="PM5-123", usb_generation="1-2:7")
+        with patch("pm0.flash.probe_device", return_value=evidence), \
+             patch("pm0.app.probe_usb_identity", return_value=SimpleNamespace(serial="OTHER")), \
+             patch("pm0.flash.usb_enumeration_generation", return_value="1-2:8"), \
+             patch("pm0.app.run_bwm_wifi_join") as join:
+            result = task.call_args.args[1]()
+        join.assert_not_called()
+        self.assertFalse(result.joined)
+        self.assertNotIn("testpass123", repr(result))
+
+    def test_bwm_wifi_close_cancels_pending_private_client(self):
+        self._fill_bwm_wifi_guide()
+        self.app.handle(Key("ENTER"))
+        with patch.object(self.app, "_task") as task:
+            self.app.handle(Key("ENTER"))
+        guard = self.app._bwm_wifi_guard
+        self.assertIsNotNone(guard)
+        self.app.close()
+        self.assertTrue(guard.cancelled)
+        self.assertIsNone(self.app._bwm_wifi_guard)
+        with patch("pm0.flash.probe_device") as probe, \
+             patch("pm0.app.run_bwm_wifi_join") as join:
+            result = task.call_args.args[1]()
+        probe.assert_not_called()
+        join.assert_not_called()
+        self.assertFalse(result.joined)
+
+    def test_bwm_wifi_errors_are_fixed_and_endpoint_saves_only_after_success(self):
+        secret = "testpass123"
+        self._fill_bwm_wifi_guide(secret)
+        self.app.handle(Key("ENTER"))
+        with patch.object(self.app, "_task") as task:
+            self.app.handle(Key("ENTER"))
+        with patch("pm0.flash.probe_device", side_effect=RuntimeError("echo --pwd " + secret)):
+            result = task.call_args.args[1]()
+        self.assertNotIn(secret, repr(result))
+        self.app.results.put(("bwm_wifi_join", result, None))
+        self.app.tick()
+        self.assertNotIn(secret, self.app.output_text)
+        self.assertIsNone(self.app.bwm_wifi_endpoint)
+        self.app.handle(Key("A", "a"))
+        self.assertNotIn("tcp:192.168.1.77:18888", self.app.endpoints)
+        self.app.results.put(("bwm_wifi_join", None, "echo --pwd " + secret))
+        self.app.tick()
+        self.assertNotIn(secret, self.app.output_text)
+        self.app.results.put(("bwm_wifi_join", WifiJoinResult(True, "tcp:192.168.1.77:18888", "ok"), None))
+        self.app.tick()
+        self.assertEqual(self.app.screen, "bwm_wifi_result")
+        self.app.handle(Key("A", "a"))
+        self.assertIn("tcp:192.168.1.77:18888", self.app.endpoints)
+
     def test_catalog_search_keeps_every_matching_command_selectable(self):
         self.app.catalog = Catalog(tuple(
             CommandEntry(f"hf test {index:04d}", "Test", "usage: hf test")
@@ -57,6 +209,44 @@ class AppTests(unittest.TestCase):
                 visible_text = [call.args[2] for call in draw_text.call_args_list
                                 if isinstance(call.args[2], str)]
                 self.assertIn(expected, visible_text)
+
+    def test_catalog_library_helper_shows_help_without_run_action(self):
+        self.app.screen = "catalog_detail"
+        self.app.selected_command = CommandEntry(
+            "amiibo/__init__.py", "Bundled library",
+            "Library only: imported by other scripts; no direct run action.",
+            kind="script",
+        )
+        with patch.object(ImageDraw.ImageDraw, "text", autospec=True) as draw_text:
+            self.app.render()
+        visible_text = [call.args[2] for call in draw_text.call_args_list
+                        if isinstance(call.args[2], str)]
+        self.assertTrue(any("Library only" in line for line in visible_text))
+        with patch.object(self.app, "_run_command") as run_command:
+            self.app.handle(Key("ENTER"))
+        run_command.assert_not_called()
+        self.assertEqual(self.app.screen, "catalog_detail")
+        self.assertIsNone(self.app.terminal)
+
+    def test_catalog_bwm_wifi_command_opens_masked_guide(self):
+        self.app.active = Connection("Proxmark 5", PM5_USB, "usb")
+        self.app.client = Path("/test/client/proxmark3")
+        self.app.selected_command = CommandEntry(
+            "pm5 bwm wifi on", "Set BWM Wi-Fi", "usage: pm5 bwm wifi on"
+        )
+        self.app.screen = "catalog_detail"
+        with patch.object(ImageDraw.ImageDraw, "text", autospec=True) as draw_text:
+            self.app.render()
+        visible_text = [call.args[2] for call in draw_text.call_args_list
+                        if isinstance(call.args[2], str)]
+        self.assertTrue(any("Enter masked setup" in line for line in visible_text))
+        with patch.object(self.app, "_guide_available", return_value=True), \
+             patch.object(self.app, "_run_command") as run_command:
+            self.app.handle(Key("ENTER"))
+        run_command.assert_not_called()
+        self.assertEqual(self.app.selected_workflow.key, "bwm_wifi_join")
+        self.assertEqual(self.app.screen, "entry_bwm_wifi_ssid")
+        self.assertIsNone(self.app.terminal)
 
     def test_catalog_pages_through_all_entries_and_keeps_selection(self):
         self.app.catalog_entries = [
@@ -130,6 +320,135 @@ class AppTests(unittest.TestCase):
             self.app.screen = screen
             self.assertEqual(self.app.render().size, (WIDTH, HEIGHT), screen)
 
+    def test_connections_c_shortcut_wins_over_letter_arrow_but_fn_right_pages(self):
+        self.app.screen = "devices"
+        with patch.object(self.app, "_auto_bluetooth") as connect:
+            self.app.handle(Key("C", "c"))
+            connect.assert_called_once_with()
+            self.app.handle(Key("RIGHT"))
+            self.assertEqual(connect.call_count, 1)
+        self.assertEqual(self.app.row_index, 5)
+        self.app.handle(Key("HOME"))
+        self.app.handle(Key("X", "x"))
+        self.assertEqual(self.app.row_index, 1)
+
+    def test_help_preserves_selection_and_scroll_without_dispatching_actions(self):
+        self.app.screen = "catalog"
+        self.app.row_index, self.app.scroll = 23, 4
+        self.app.catalog_query = "hardware"
+        with patch.object(self.app, "_task") as task, patch.object(self.app, "_run_command") as command:
+            self.app.handle(Key("?", "?"))
+            self.assertIn("All commands", "\n".join(self.app.controls_lines))
+            self.app.handle(Key("RIGHT"))
+            self.assertEqual(self.app.controls_scroll, 8)
+            self.app.handle(Key("END"))
+            self.assertEqual(self.app.controls_scroll, len(self.app.controls_lines) - 8)
+            self.app.handle(Key("HOME"))
+            self.assertEqual(self.app.controls_scroll, 0)
+            for theme in THEMES:
+                self.app.theme = theme
+                self.assertEqual(self.app.render().size, (WIDTH, HEIGHT))
+            self.app.handle(Key("ESC"))
+            task.assert_not_called()
+            command.assert_not_called()
+        self.assertIsNone(self.app.controls_lines)
+        self.assertEqual((self.app.screen, self.app.row_index, self.app.scroll, self.app.catalog_query),
+                         ("catalog", 23, 4, "hardware"))
+
+    def test_help_menu_and_question_mark_leave_console_and_text_input_intact(self):
+        self.app.menu_index = MENU.index("Help & controls")
+        self.app.handle(Key("ENTER"))
+        self.assertIn("Console", self.app.controls_lines)
+        self.app.handle(Key("ENTER"))
+        self.assertIsNone(self.app.controls_lines)
+        self.app.screen, self.app.entry_kind, self.app.entry = "entry_search", "search", ""
+        self.app.handle(Key("?", "?"))
+        self.assertEqual(self.app.entry, "?")
+        self.assertIsNone(self.app.controls_lines)
+        self.app.screen = "console"
+        self.app.terminal = Mock(alive=True)
+        self.app.handle(Key("?", "?"))
+        self.app.terminal.send.assert_called_once_with("?")
+        self.assertIsNone(self.app.controls_lines)
+
+    def test_main_lists_page_and_bound_first_last_selection(self):
+        self.app.handle(Key("RIGHT"))
+        self.assertEqual(self.app.menu_index, 6)
+        self.app.handle(Key("END"))
+        self.assertEqual(self.app.menu_index, len(MENU) - 1)
+        self.app.handle(Key("RIGHT"))
+        self.assertEqual(self.app.menu_index, len(MENU) - 1)
+        self.app.handle(Key("HOME"))
+        self.assertEqual(self.app.menu_index, 0)
+        self.app.workspace.mkdir(parents=True, exist_ok=True)
+        for index in range(13):
+            (self.app.workspace / f"sample-{index:02d}.txt").write_text("saved output")
+        self.app.bundle_entries = [self.root / f"bundle-{index}.tar.gz" for index in range(13)]
+        self.app.bluetooth_candidates = [BluetoothDevice(f"00:11:22:33:44:{index:02X}", "BlueShark", "bt", True)
+                                         for index in range(13)]
+        for screen in ("files", "bundle_picker", "bluetooth_choose"):
+            with self.subTest(screen=screen):
+                self.app.screen, self.app.row_index = screen, 0
+                self.app.handle(Key("PAGEDOWN"))
+                self.assertEqual(self.app.row_index, 5)
+                self.app.handle(Key("END"))
+                self.assertEqual(self.app.row_index, 12)
+                self.app.handle(Key("RIGHT"))
+                self.assertEqual(self.app.row_index, 12)
+                self.app.handle(Key("HOME"))
+                self.assertEqual(self.app.row_index, 0)
+
+    def test_empty_bluetooth_chooser_and_bundle_list_page_without_selecting(self):
+        for screen in ("bluetooth_choose", "bundle_picker"):
+            self.app.screen, self.app.row_index = screen, 2
+            for name in ("END", "UP", "DOWN", "ENTER"):
+                self.app.handle(Key(name))
+            self.assertEqual(self.app.row_index, 0)
+
+    def test_connections_paging_displays_the_next_whole_page(self):
+        self.app.connections = [Connection(f"USB candidate {index:02d}", f"/dev/ttyACM{index}", "usb")
+                                for index in range(13)]
+        self.app.screen, self.app.row_index = "devices", 0
+        self.app.handle(Key("RIGHT"))
+        with patch.object(ImageDraw.ImageDraw, "text", autospec=True) as draw:
+            self.app.render()
+        labels = [call.args[2] for call in draw.call_args_list
+                  if isinstance(call.args[2], str) and call.args[2].startswith("USB candidate")]
+        self.assertEqual(labels, [f"USB candidate {index:02d}" for index in range(5, 10)])
+
+    def test_cancelled_bluetooth_scan_cannot_start_pairing_or_save_a_result(self):
+        self.app.client = Path("/client")
+        with patch.object(self.app, "_task"):
+            self.app._auto_bluetooth()
+        self.app.busy = True
+        self.app.handle(Key("ESC"))
+        self.assertTrue(self.app._bluetooth_cancel.is_set())
+        self.assertTrue(self.app.busy)
+        self.assertEqual(self.app.output_title, "Cancelling Bluetooth")
+        self.app.results.put(("bluetooth_auto_scan", [BluetoothDevice("01:23:45:67:89:AB", "BlueShark", "bt", False)], None))
+        with patch.object(self.app, "_connect_bluetooth") as connect:
+            self.assertTrue(self.app.tick(), "Cancellation completion must redraw the display")
+        connect.assert_not_called()
+        self.assertFalse(self.app.busy)
+        self.assertEqual(self.app.output_title, "Bluetooth cancelled")
+        self.assertEqual(load_endpoints(self.config), [])
+        self.app.handle(Key("ESC"))
+        self.assertEqual(self.app.screen, "devices")
+
+    def test_system_check_runs_background_local_diagnostics_and_renders_report(self):
+        collect, formatter = Mock(return_value={"ok": True}), Mock(return_value="Local checks passed")
+        diagnostics = SimpleNamespace(collect_diagnostics=collect, format_diagnostics=formatter)
+        self.app.menu_index = MENU.index("System check")
+        with patch.dict("sys.modules", {"pm0.diagnostics": diagnostics}), patch.object(self.app, "_task") as task, \
+                patch.object(self.app, "_run_command") as run:
+            self.app.handle(Key("ENTER"))
+            self.assertEqual(task.call_args.args, ("diagnostics", collect))
+            self.app.results.put(("diagnostics", {"ok": True}, None))
+            self.app.tick()
+            run.assert_not_called()
+        formatter.assert_called_once_with({"ok": True})
+        self.assertEqual((self.app.output_title, self.app.output_text), ("System check", "Local checks passed"))
+
     def test_startup_warns_when_detached_flash_is_still_running(self):
         active = self.root / "flash-state" / "job-1"
         with patch("pm0.flash_process.active_flash_workers", return_value=(active,)):
@@ -146,7 +465,7 @@ class AppTests(unittest.TestCase):
     def test_saved_endpoint_add_and_remove(self):
         self.app.handle(Key("ENTER"))
         self.assertEqual(self.app.screen, "devices")
-        self.app.row_index = len(self.app.connections) + 2
+        self.app.row_index = self.app._device_options().index("Add endpoint")
         self.app.handle(Key("ENTER"))
         self.assertEqual(self.app.screen, "entry_endpoint")
         self.app.entry = "tcp:192.168.1.50"
@@ -167,7 +486,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.app.active.port, "/dev/ttyACM0")
 
         self.app.screen = "devices"
-        self.app.row_index = len(self.app.connections) + 3
+        self.app.row_index = self.app._device_options().index("Use offline console")
         self.app.handle(Key("ENTER"))
         self.assertIsNone(self.app.active)
         self.assertEqual(self.app.screen, "home")
@@ -186,7 +505,7 @@ class AppTests(unittest.TestCase):
 
     def test_invalid_endpoint_explains_error(self):
         self.app.handle(Key("ENTER"))
-        self.app.row_index = len(self.app.connections) + 2
+        self.app.row_index = self.app._device_options().index("Add endpoint")
         self.app.handle(Key("ENTER"))
         self.app.entry = "ssh:host"
         self.app.handle(Key("ENTER"))
@@ -201,7 +520,81 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.app.screen, "entry_pin")
         self.assertEqual(self.app.pending_pair_address, "AA:BB:CC:DD:EE:FF")
 
+    def test_connections_focuses_automatic_bluetooth_setup(self):
+        self.app.handle(Key("ENTER"))
+        self.assertEqual(self.app._device_options()[self.app.row_index], "Connect Bluetooth")
+        self.app.client = Path("/client")
+        with patch.object(self.app, "_task") as task:
+            self.app.handle(Key("ENTER"))
+        self.assertEqual(task.call_args.args[0], "bluetooth_auto_scan")
+
+    def test_one_fresh_product_connects_without_another_selection(self):
+        device = BluetoothDevice("01:23:45:67:89:AB", "PM3_RDV4.0", "bt", False)
+        self.app.results.put(("bluetooth_auto_scan", [device], None))
+        with patch.object(self.app, "_connect_bluetooth") as connect:
+            self.app.tick()
+        connect.assert_called_once_with(device)
+        self.assertEqual(load_endpoints(self.config), [])
+
+    def test_multiple_nearby_proxmarks_require_a_selection(self):
+        first = BluetoothDevice("01:23:45:67:89:AB", "BlueShark", "bt", False)
+        second = BluetoothDevice("AA:BB:CC:DD:EE:FF", "PM5 BWM", "ble", False)
+        self.app.results.put(("bluetooth_auto_scan", [first, second], None))
+        with patch.object(self.app, "_connect_bluetooth") as connect:
+            self.app.tick()
+            connect.assert_not_called()
+            self.assertEqual(self.app.screen, "bluetooth_choose")
+            self.app.handle(Key("DOWN"))
+            self.app.handle(Key("ENTER"))
+        connect.assert_called_once_with(second)
+        self.assertEqual(self.app.render().size, (WIDTH, HEIGHT))
+
+    def test_no_bluetooth_product_is_a_helpful_non_connection(self):
+        self.app.results.put(("bluetooth_auto_scan", [], None))
+        self.app.tick()
+        self.assertEqual(self.app.output_title, "No Proxmark found")
+        self.assertEqual(load_endpoints(self.config), [])
+
+    def test_only_verified_bluetooth_result_is_saved_and_selected(self):
+        link = BluetoothLink(Connection("BlueShark · RDV4", "bt:01:23:45:67:89:AB", "bt"), "rdv4", "device.... PM3 RDV4")
+        self.app.results.put(("bluetooth_connect", link, None))
+        self.app.tick()
+        self.assertEqual(self.app.active, link.connection)
+        self.assertEqual(load_endpoints(self.config), [link.connection.port])
+        self.assertEqual(load_endpoints(self.app.verified_bluetooth_path), [link.connection.port])
+        self.assertEqual(self.app.output_title, "Bluetooth connected")
+
+    def test_failed_connection_offers_code_retry_without_saving_endpoint(self):
+        self.app.bluetooth_target = BluetoothDevice("01:23:45:67:89:AB", "BlueShark", "bt", False)
+        self.app.results.put(("bluetooth_connect", None, "Pairing failed"))
+        self.app.tick()
+        self.assertIsNone(self.app.active)
+        self.assertEqual(load_endpoints(self.config), [])
+        self.assertEqual(self.app.screen, "bluetooth_retry")
+        self.app.handle(Key("ENTER"))
+        self.app.entry = "482913"
+        with patch.object(ImageDraw.ImageDraw, "text", autospec=True) as draw:
+            self.app.render()
+        self.assertNotIn("482913", " ".join(str(call.args[2]) for call in draw.call_args_list))
+        with patch.object(self.app, "_connect_bluetooth") as connect:
+            self.app.handle(Key("ENTER"))
+        self.assertEqual(connect.call_args.args[1], "482913")
+        self.assertEqual(self.app.entry, "")
+
+    def test_progress_keeps_worker_busy_and_close_discards_late_success(self):
+        self.app.busy = True
+        self.app.results.put(("bluetooth_progress", "Pairing…", None))
+        self.app.tick()
+        self.assertTrue(self.app.busy)
+        self.app.close()
+        link = BluetoothLink(Connection("BlueShark", "bt:01:23:45:67:89:AB", "bt"), "rdv4", "")
+        self.app.results.put(("bluetooth_connect", link, None))
+        self.app.tick()
+        self.assertEqual(load_endpoints(self.config), [])
+        self.assertIsNone(self.app.active)
+
     def test_renamed_scan_result_requires_explicit_bt_or_ble_selection(self):
+        self.app.client = Path("/client")
         address = "01:23:45:67:89:AB"
         self.app.scanned = [BluetoothDevice(address, "MyCustomWirelessModuleName", "unknown", False)]
         self.app.refresh()
@@ -213,9 +606,10 @@ class AppTests(unittest.TestCase):
         self.app.row_index = 2
         with patch.object(self.app, "_task") as task:
             self.app.handle(Key("ENTER"))
-        task.assert_not_called()
-        self.assertEqual(self.app.active.port, f"ble:{address}")
-        self.assertEqual(load_endpoints(self.config), [f"ble:{address}"])
+        self.assertEqual(task.call_args.args[0], "bluetooth_connect")
+        self.assertEqual(self.app.bluetooth_target.transport_hint, "ble")
+        self.assertIsNone(self.app.active)
+        self.assertEqual(load_endpoints(self.config), [])
 
     def test_renamed_classic_choice_shows_pin_before_pairing(self):
         address = "AA:BB:CC:DD:EE:FF"
@@ -230,6 +624,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.app.pending_pair_address, address)
 
     def test_bwm_pairing_can_be_started_from_a_scanned_or_saved_ble_endpoint(self):
+        self.app.client = Path("/client")
         self.app.scanned = [BluetoothDevice("01:23:45:67:89:AB", "Proxmark5 BWM", "ble", False)]
         self.app.refresh()
         self.app.screen = "devices"
@@ -248,6 +643,13 @@ class AppTests(unittest.TestCase):
 
         self.app.results.put(("pair_bwm", PairingResult("01:23:45:67:89:AB", True, True,
                                                         "Paired and trusted"), None))
+        with patch.object(self.app, "_task") as task:
+            self.app.tick()
+        self.assertEqual(task.call_args.args[0], "bluetooth_connect")
+        self.assertIsNone(self.app.active)
+        self.assertEqual(load_endpoints(self.config), [])
+        link = BluetoothLink(Connection("PM5 BWM", "ble:01:23:45:67:89:AB", "ble"), "pm5", "")
+        self.app.results.put(("bluetooth_connect", link, None))
         self.app.tick()
         self.assertEqual(self.app.active.port, "ble:01:23:45:67:89:AB")
         self.assertEqual(load_endpoints(self.config), ["ble:01:23:45:67:89:AB"])
@@ -310,6 +712,10 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.app.screen, "console")
         self.assertIn("A0A1A2A3A4A5", "\n".join(self.app.terminal_screen.all_lines()))
         self.app.terminal.close.assert_not_called()
+        self.app.terminal.poll.return_value = [TerminalEvent(
+            "output", "[+] 003 | 013 | 010203040506 | D | ------------ | 0\r\n")]
+        self.app.tick()
+        self.assertEqual(len(self.app.key_activity.snapshot().keys), 3)
 
     def test_key_view_shows_full_plus_key_and_only_measured_phase_progress(self):
         self.app.key_activity.reset("hf mfp chk -s 0 -e 6")

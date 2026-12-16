@@ -2,15 +2,37 @@
 
 PM0 indexes the `.lua`, `.cmd`, and `.py` files shipped with each selected
 upstream client. The catalog preserves each filename and extension and offers
-the upstream `script run <name>` command. A catalog entry means the file was
+the upstream `script run <name>` action for entries that are not known
+libraries. A catalog entry means the file was
 found in that source revision. It does **not** mean that every code path ran on
 Cardputer Zero.
+
+On the tested `c2bde38b3087` bundle, the installed catalog matches all 130
+script files (85 Lua, 40 Python, and 5 CMD), with no missing catalog path.
+All 40 Python files parse, and all 85 Lua files parse using the same Lua 5.4
+library linked by the installed client. Static Python import roots resolve on
+the installed system except optional `colors`, for which the six importing
+scripts provide a fallback. These are syntax and dependency checks, not a
+device execution result. Some catalogued files are libraries: for example,
+`amiibo/__init__.py` is found by `script run` but cannot run directly because
+its relative imports require package context. Use `amiibo_change_uid.py` for
+that upstream feature.
 
 The ARM64 bundle workflow creates one temporary Lua, Python, and CMD script,
 runs each through the built client in offline mode, and checks output. The
 Lua/Python probes import the built-in `pm3` bindings. This checks script engine
 and binding availability for that build. Hardware, graphical, external-tool,
 and per-script behavior still require separate testing.
+
+RRG also declares two generated Lua libraries in its client build:
+`lualibs/pm3_cmd.lua` from `include/pm3_cmd.h`, and
+`lualibs/mfc_default_keys.lua` from `client/dictionaries/mfc_default_keys.dic`.
+They are not tracked source files. PM0's bundle builder now runs the pinned
+upstream AWK generators, records generator, input, and output hashes in the
+manifest, and tests both `require` calls using the staged client's offline Lua
+engine. An older bundle assembled without these files can list scripts but
+fails to run scripts that import `commands` or the default key list; select a
+new verified bundle to obtain the generated libraries.
 
 The workflow also builds four AArch64 CPU recovery helpers. The bundle places
 them under the upstream `tools` tree, where `pm3_resources.find_tool()` searches
@@ -39,8 +61,13 @@ timing still need physical acceptance.
 
 ## Machine-readable dependency fields
 
-Every script entry in `pm0-catalog.json` has `script_execution` set to
-`indexed_unverified`. Python entries also carry `script_imports`, a list of
+Each script entry has `script_execution` set to `indexed_unverified` or
+`library_only`. PM0 derives `library_only` for the bundled PyAmiibo package
+modules, the generated `pm3.py` binding, the `pm3_resources.py` lookup
+library, and the PM0 graph helper. This classification also applies when PM0
+loads an older cached catalog, without changing the selected bundle. Other
+entries remain unverified until individually tested. Python entries also carry
+`script_imports`, a list of
 third-party module roots found by parsing the source. Each item contains:
 
 | Field | Meaning |
@@ -60,7 +87,7 @@ bitarray, Bleak, cryptography, Matplotlib, NumPy, PyAudio, PyCryptodome, and
 Requests. The build imports these modules on Debian Trixie ARM64. This does not
 prove that a script's device, audio, or display behavior works on the stock OS.
 
-At upstream commit `7c53d465498beaead1ce0bf901bb8d2ae577e29e`, examples
+At upstream commit `c2bde38b30870ef98ef8bba6b6763f6b113b3d86`, examples
 that need further acceptance work are:
 
 | Script | Dependency or runtime issue |

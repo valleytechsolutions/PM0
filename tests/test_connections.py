@@ -1,11 +1,13 @@
 """BlueZ setup behavior without requiring a radio."""
 
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
 
-from pm0.connections import bluetooth_connection_choices, pair_blueshark, pair_bwm, scan_bluetooth
-from pm0.backend import BluetoothDevice
+from pm0.connections import (automatic_bluetooth_candidates, bluetooth_connection_choices,
+                             connect_bluetooth, pair_blueshark, pair_bwm, scan_bluetooth)
+from pm0.backend import BluetoothDevice, CommandResult
 
 
 class _FakeSession:
@@ -32,6 +34,81 @@ class _FakeSession:
 
 
 class ConnectionTests(unittest.TestCase):
+    def test_automatic_discovery_recognizes_both_products_but_not_generic_radios(self):
+        names = ["PM3_RDV4.0", "BlueShark", "Proxmark5", "PM5 BWM", "BWM-1234", "HC-05", "Keyboard"]
+        devices = [BluetoothDevice(f"01:23:45:67:89:{i:02X}", name, "unknown", False)
+                   for i, name in enumerate(names)]
+        found = automatic_bluetooth_candidates(devices + devices[:1])
+        self.assertEqual([item.transport_hint for item in found], ["bt", "bt", "ble", "ble", "ble"])
+
+    def test_auto_scan_excludes_cached_devices_without_a_fresh_report(self):
+        current = BluetoothDevice("01:23:45:67:89:AB", "BlueShark", "bt", False)
+        stale = BluetoothDevice("AA:BB:CC:DD:EE:FF", "Proxmark5", "ble", True)
+        def run(argv, **kwargs):
+            return SimpleNamespace(returncode=0, stdout="\x1b[0;34m[CHG]\x1b[0m Device 01:23:45:67:89:AB RSSI: -50", stderr="")
+        with patch("pm0.connections.discover_bluetooth", return_value=[stale, current]):
+            self.assertEqual(scan_bluetooth(3, run=run, fresh_only=True), [current])
+
+    def test_verified_address_can_reconnect_when_name_is_missing(self):
+        device = BluetoothDevice("01:23:45:67:89:AB", "01-23-45-67-89-AB", "unknown", True)
+        self.assertEqual(automatic_bluetooth_candidates([device]), [])
+        found = automatic_bluetooth_candidates([device], ("bt:01:23:45:67:89:AB",))
+        self.assertEqual(found[0].transport_hint, "bt")
+        self.assertEqual(automatic_bluetooth_candidates([device], (
+            "bt:01:23:45:67:89:AB", "ble:01:23:45:67:89:AB")), [])
+
+    def test_blueshark_connect_pairs_once_then_checks_live_model(self):
+        device = BluetoothDevice("01:23:45:67:89:AB", "PM3_RDV4.0", "bt", False)
+        with patch("pm0.connections.pair_blueshark") as pair, \
+             patch("pm0.connections.run_command", return_value=CommandResult("[=] device...... PM3 RDV4", 0, False)) as run:
+            pair.return_value.paired = True
+            result = connect_bluetooth(Path("/client"), device)
+        self.assertEqual(result.model, "rdv4")
+        self.assertEqual(pair.call_args.args, (device.address, "1234"))
+        self.assertEqual(pair.call_count, 1)
+        self.assertEqual(run.call_args.args[1:], ("bt:" + device.address, "hw version"))
+
+    def test_bwm_open_mode_checks_ble_without_creating_a_bond(self):
+        device = BluetoothDevice("01:23:45:67:89:AB", "Proxmark5", "ble", False)
+        with patch("pm0.connections.pair_bwm") as pair, \
+             patch("pm0.connections.run_command", return_value=CommandResult("[=] device...... PM5", 0, False)):
+            result = connect_bluetooth(Path("/client"), device)
+        pair.assert_not_called()
+        self.assertEqual(result.connection.kind, "ble")
+
+    def test_protected_bwm_pairs_only_when_code_supplied(self):
+        device = BluetoothDevice("01:23:45:67:89:AB", "Proxmark5", "ble", False)
+        with patch("pm0.connections.pair_bwm") as pair, \
+             patch("pm0.connections.run_command", return_value=CommandResult("[=] device...... PM5", 0, False)):
+            pair.return_value.paired = True
+            connect_bluetooth(Path("/client"), device, code="482913")
+        self.assertEqual(pair.call_args.args, (device.address, "482913"))
+
+    def test_wrong_model_or_timeout_never_returns_connected(self):
+        device = BluetoothDevice("01:23:45:67:89:AB", "BlueShark", "bt", True)
+        for result in (CommandResult("device...... PM5", 0, False),
+                       CommandResult("device...... PM3 RDV4", 0, True),
+                       CommandResult("device...... PM3 RDV4", 1, False),
+                       CommandResult("No hardware", 0, False)):
+            with self.subTest(result=result), patch("pm0.connections.run_command", return_value=result), \
+                 self.assertRaises(RuntimeError):
+                connect_bluetooth(Path("/client"), device)
+
+    def test_cancelled_connection_never_pairs_or_probes(self):
+        device = BluetoothDevice("01:23:45:67:89:AB", "BlueShark", "bt", False)
+        with patch("pm0.connections.pair_blueshark") as pair, \
+             patch("pm0.connections.run_command") as run, self.assertRaisesRegex(RuntimeError, "cancelled"):
+            connect_bluetooth(Path("/client"), device, cancelled=lambda: True)
+        pair.assert_not_called()
+        run.assert_not_called()
+
+    def test_pairing_cancellation_releases_agent_without_sending_pin(self):
+        session = _FakeSession(["bluetoothctl"])
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            pair_blueshark("01:23:45:67:89:AB", session_factory=lambda argv: session, cancelled=lambda: True)
+        self.assertNotIn("1234", session.sent)
+        self.assertIn("cancel-pairing 01:23:45:67:89:AB", session.sent)
+
     def test_renamed_module_offers_explicit_classic_and_ble_choices(self):
         device = BluetoothDevice("01:23:45:67:89:ab", "My radio", "unknown", False)
         choices = bluetooth_connection_choices(device)

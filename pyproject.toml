@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pm0"
-version = "0.1.14"
+version = "0.1.25"
 description = "Cardputer Zero interface for Proxmark3, RDV4 and Proxmark 5"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -14,6 +14,8 @@ license = { text = "GPL-3.0-only" }
 [project.scripts]
 pm0 = "pm0.__main__:main"
 pm0-update = "pm0.updater:main"
+pm0-doctor = "pm0.diagnostics:main"
+pm0-catalog-audit = "pm0.catalog_audit:main"
 
 [tool.setuptools.packages.find]
 include = ["pm0*"]

@@ -10,20 +10,53 @@ Host unit tests and an ARM64 package build do not establish hardware acceptance.
 Public source availability does not mean the device features are physically
 verified. Do not publish an AppStore package on host evidence alone.
 
+## Recorded physical evidence
+
+On 2026-12-15, PM0 0.1.23 (`079b6cd72979c031e763b96a745243b76eb1787f`)
+completed a USB OS-only migration of the owner's RDV4.01 on the stock Cardputer
+Zero. The selected RRG source was `c2bde38b30870ef98ef8bba6b6763f6b113b3d86`.
+PM0 verified the old v7 device's model and genuine RDV4 signature, then checked
+a new same-serial USB enumeration, bootloader 1.0.0, and 512 KiB chip capacity.
+The guarded backend supplied one fullimage with no bootrom unlock flag.
+
+The upstream flasher exited 0 and read back all 475,427 written bytes. After a
+normal USB reconnect, `hw version` and `hw status` completed through the current
+client; PM0 reported `complete=true`, `os_match=true`, and `revision_match=true`.
+The OS became `v4.23346-1839-gc2bde38b3`, while bootrom remained
+`v4.21611-321-gc7b95a94e`. The fullimage SHA-256 was
+`486b3abd00f7a00a27287b25d0504478cd308867e7afbafded4dd77012cfd4a7`;
+the PM0 package SHA-256 was
+`77ea8472974001d1cfb13667f132c312266056bd81c42741bd28d4ed03317cd3`.
+
+This result covers the guarded backend and this USB migration. It does not
+complete the on-screen flash workflow, later firmware updates, bootrom writes,
+BlueShark, PM5/BWM, or recovery acceptance below. The separate smartcard module
+still reported v4.42 as outdated and was not updated by this operation.
+
+A separate smartcard-module update on the same date used the SHA-512-verified
+`sim024.bin` from that bundle. The updater reported successful write/readback,
+but `hw status` could not read the module version, including after a full power
+cycle. The official `sim014.bin` from RRG revision
+`7bdd6760a2950a5fdc99126f515c567570c4aade` was restored after verifying its upstream
+SHA-512 sidecar; `hw status` again reported v4.42. The latest smartcard-module
+update is **not accepted** on this unit. Its main RDV4 OS remains at the updated
+revision above. Do not equate an updater success message with a working module.
+
 ## Environment and installation
 
 - [ ] On the stock Cardputer Zero, record `cat /etc/os-release`,
   `dpkg --print-architecture`, `python3 --version`, and `df -h /`.
   Copy the package and its `.sha256` file to the device and run
-  `sha256sum -c pm0_0.1.14_arm64.deb.sha256` before installation.
-  Run `sudo apt install --simulate --no-remove ./pm0_0.1.14_arm64.deb`; confirm that its
+  `sha256sum -c pm0_0.1.24_arm64.deb.sha256` before installation.
+  Run `sudo apt install --simulate --no-remove ./pm0_0.1.24_arm64.deb`; confirm that its
   dependencies resolve and that no unrelated packages would be removed. Save
   the output. CI simulates installation on Debian Trixie ARM64, which does not
   prove resolution on the device's exact stock image.
 - [ ] Install the ARM64 `.deb` on stock Cardputer Zero OS through its package
   installer; launch PM0 from APPLaunch with the built-in screen and keyboard.
 - [ ] Confirm 320 × 170 rendering, readable scrolling and focus, all five
-  themes, the default green-on-black theme, suspend/resume, and clean exit.
+  themes, the default green-on-black theme, the black and gold PM0 crown in
+  APPLaunch and the app header, suspend/resume, and clean exit.
 - [ ] Confirm the USB Host switch is set right/down; use USB-C2 for external
   power during USB tests. Verify the PM0 user can open the discovered serial
   device without root.
@@ -32,6 +65,10 @@ verified. Do not publish an AppStore package on host evidence alone.
   with Fn+Left/Right, can search its first and last entries, and opens complete
   help. Confirm scripts from `luascripts`,
   `cmdscripts`, and `pyscripts` are indexed when built with Python support.
+  For the tested `c2bde38b3087` master bundle, compare its 1,141 exact
+  executable command paths and 130 staged script paths with the installed
+  catalog; confirm no command lacks its full help. Recalculate these counts
+  for any newer upstream revision rather than assuming they stay fixed.
 - [ ] Start with an unrelated USB serial candidate present. Confirm PM0 stays
   offline, explicitly selecting a discovered Proxmark binds the console, and
   Connections > Use offline console returns it to offline mode.
@@ -49,6 +86,92 @@ verified. Do not publish an AppStore package on host evidence alone.
   measured progress. Page through more than two reported keys, then press Esc
   once to inspect raw output and answer any upstream prompt. Compare every
   displayed value with that raw output; check all five themes for legibility.
+- [ ] Browse all six Field workflows categories, including the last page of
+  each, on the Cardputer keyboard. Confirm each guide shows the exact command
+  from the installed upstream catalog, an absent command is blocked, and the
+  selected USB or Bluetooth connection is used. With owned test tags, check
+  LF search, continuous EM410x/HID and ISO14443-A reading, HF/LF capture,
+  `trace save`, `data save`, and trace review, iCLASS reader/dump, Classic key
+  recovery and key check, Classic block/sector reads and dumps, offline
+  `hf mf view -f` of a saved dump, Ultralight reads and dumps, all three NDEF
+  read paths, and APDU/EMV reads against raw console output. Check the saved
+  binary trace, LF samples, or card dump separately from the field session
+  text; a text save alone does not establish a device capture.
+- [ ] On a compatible sacrificial magic Classic card, compare `hf mf info`,
+  `hf mf cview`, and a named `hf mf csave -f NAME` dump with the raw upstream
+  client. Check that `hf mf cload` requires an explicit file or emulator source
+  and an on-device confirmation. Check that the UID guide rejects malformed
+  values and the wipe option; if a UID write is tested, read the card again to
+  verify its actual UID and memory on the intended target.
+- [ ] With an owned DESFire test card, compare the RRG `hf mfdes info`,
+  `getversion`, `lsapp`, `getfilesettings`, and `read` guide output against the
+  raw client. Confirm file guides reject a missing or malformed 3-byte AID or
+  1-byte file ID, and distinguish a card's authentication refusal from an empty
+  file. The RaspyJack DESFire screen uses a different reader transport.
+- [ ] Run one ISO14443-A APDU guide on a permitted card. Confirm its command
+  selects the card with `-s` and drops the RF field afterward; reject a guided
+  `-k` command that would leave the field active. Compare the complete response
+  and status words with the raw upstream console.
+- [ ] In APDU explorer, enter a permitted command APDU, including spaced hex.
+  Browse all 11 named examples with the Cardputer keys, inspect one, and
+  confirm it pre-fills an editable command without sending anything.
+  Verify the selected client receives exactly one `hf 14a apdu --select -d`
+  command, that an explicit upstream `<<<` response is needed before PM0 shows
+  a status word, and that the result agrees with the raw console. Reject odd
+  digits, nonhex input, and a second submission while the first command is
+  active. Confirm the RF field is off after the command and after interrupting
+  it; an automated multi-command scan is not part of this acceptance step.
+- [ ] With no Proxmark selected, use the guides for `trace list`, `data save`,
+  and `trace save -1 -f NAME`; confirm other device-dependent guides stay
+  blocked. Switch to an older verified client bundle and confirm a guide
+  missing from that bundle's catalog is blocked before sending a command.
+- [ ] Confirm the field activity screen displays only labelled facts present
+  in the raw output, that Ctrl+C interrupts a continuous operation, and that
+  S saves a private, bounded session file only when requested. Check that
+  notebook entries are built only from explicit EM410x, HID, Indala, or
+  ISO14443-A reader/info output; deduplicate repeat reads; show source
+  evidence; warn at the 500-record limit; and persist IDs only after S in the
+  notebook. Field S must save terminal text without saving notebook IDs.
+  Restart PM0 and verify the saved entries reload. Check malformed,
+  ambiguous, and missing decoder output does not create a tag record.
+- [ ] Open Saved cards offline. Browse notebook IDs and exact RRG save files in
+  the upstream dump folder from `~/.proxmark3/preferences.json`, or the home
+  fallback when that setting is missing, plus PM0/dumps. Set a custom RRG dump
+  path and confirm PM0 reads direct files there; malformed, relative, missing,
+  or symlinked path settings must fall back safely. Export one ID
+  with X and confirm the output is PM0 observation JSON with its original
+  evidence, clearly identified as an ID rather than card memory. Export one
+  upstream binary dump with X, compare every copied byte to its source, and
+  check its SHA-256 sidecar. Confirm the browser ignores symlinks and does not
+  alter the source. Do not treat either export as a Flipper `.nfc` conversion.
+- [ ] From Saved cards, press I on an exact 1024-byte raw `.bin` file and an
+  exact 4096-byte raw `.bin` file. Compare sector numbers, block numbers,
+  offsets, hex bytes, and literal data-block ASCII with the original bytes;
+  ensure trailer key bytes are not rendered as ASCII. Check the final sector
+  of both layouts, reject truncated and oversized files, and confirm the
+  viewer needs no Proxmark connection and never changes the source file.
+- [ ] From Saved cards, press B on a direct raw `.bin` file containing 24–2,048
+  bytes in eight-byte blocks. Compare each block number, offset, and hex byte
+  with the original, including the last block. Confirm Left/Right pages the
+  list and the viewer works with no Proxmark connected. Reject misaligned,
+  undersized, oversized, and symlinked files; confirm no source-file change
+  or terminal command. The UI must label this an iCLASS *candidate*, without
+  claiming a successful read, decrypted data, or a credential.
+- [ ] Before any LF or HF tag write or active reader test, confirm missing or
+  malformed input is rejected and Esc cancels without sending a command. On
+  a sacrificial writable tag and isolated test reader, exercise the explicit
+  confirmation. Prefill an LF clone and emulation from a notebook record;
+  after cloning, remove the original and run a separate readback with only
+  the candidate tag present. Confirm that readback closes the earlier client
+  session, starts a fresh one, and stays unverified until the new client prompt
+  follows its read output. Check matched, mismatched, and unverified states
+  against explicit same-protocol upstream output. For saved HF UIDs, verify
+  a separate `hf 14a reader` compares only the UID and offers no clone action.
+  Stop each emulation or
+  reader test. Separately verify Classic/Ultralight block, NDEF, format, and
+  restore writes on compatible test cards. Record any upstream option or output
+  differences for the pinned client revision. Do not count a successful
+  command exit as proof that a clone matches the intended ID.
 - [ ] With the pinned master bundle, a selected Proxmark, and a working
   Cardputer audio output, run `script run theremin.py`. Confirm live HF tuning
   changes the sound through the selected USB or wireless connection, then stop
@@ -82,6 +205,13 @@ verified. Do not publish an AppStore package on host evidence alone.
 
 ## RDV4.01 and BlueShark
 
+- [ ] In Connections, use **Connect Bluetooth** or C. With one nearby named
+  BlueShark, verify scan, pairing, live hardware verification, and endpoint
+  saving complete without entering an address. With both BlueShark and BWM
+  advertising, verify PM0 asks which one to connect. An unrelated HC-05 or a
+  stale cached device must not be selected automatically. Check a changed PIN,
+  unavailable adapter, weak signal, and failed live identity without a false
+  Connected result. Verify the same flow works without Internet access.
 - [ ] With the RDV4.01 connected by USB, record the USB port and the live
   `hw version` and `hw status` output. Confirm PM0 identifies the RDV4 platform
   from the live version response before offering the RDV4 firmware profile.
@@ -128,6 +258,12 @@ verified. Do not publish an AppStore package on host evidence alone.
 
 ## Proxmark 5 and BWM
 
+- [ ] Record the 96-bit `Processor Unique ID` printed by `hw version` before a
+  guided BLE or Wi-Fi PM5 fullimage flash or BLE BWM upgrade. PM0 must see the
+  same ID at final preflight, in the detached write supervisor, and after the
+  reconnect. If older PM5 firmware does not report that ID, use USB for the
+  guided update; a matching model or wireless address alone does not prove
+  physical identity. Verify through the same wireless endpoint used to write.
 - [ ] With the PM5 connected by USB, record live `hw version` and `hw status`.
   Confirm the app selects the PM5 profile from the live response and rejects a
   mismatched RDV4 profile.
@@ -145,11 +281,30 @@ verified. Do not publish an AppStore package on host evidence alone.
 - [ ] Connect through BWM `ble:<MAC>` and run `hw version`, `hw status`, an
   HF/LF command, and a script. If Wi-Fi is configured, repeat on
   `tcp:<host>:18888` and `udp:<host>:18888`.
+- [ ] From Advanced > Connect BWM Wi-Fi, choose a PM5 USB
+  `/dev/serial/by-id` entry or direct BWM BLE link. Confirm a live identity
+  check recognizes PM5 on that selected link and, for USB, its serial and
+  enumeration stay stable before any Wi-Fi command is sent; an RDV4, offline
+  console, unrelated or reassigned USB serial device, or unsupported endpoint
+  must be refused. Enter a
+  throwaway test SSID and password, check that the password screen masks every
+  character and the confirmation screen never shows the password, then cancel
+  once without changing BWM settings. Repeat and confirm the guide runs one
+  private `--incognito` upstream client, sends the credential through stdin
+  rather than process arguments or environment, and leaves it out of PM0
+  screens, captures, session files, and upstream client logs. Check success,
+  rejection, timeout, and disconnect paths for credential leaks. A reported
+  address is only a setup result; press A to save its `tcp:` endpoint to
+  Connections or Esc to leave it unsaved. Connect to that endpoint and verify
+  `hw version`, `hw status`, and a read command over the actual Wi-Fi link.
+  Confirm a later reconnect works. Record the tested BWM firmware and network.
 - [ ] If direct `ble:<MAC>` fails, select the BWM in Connections and press B to
   start the optional upstream BLE bridge. Confirm its TCP listener binds only
   `127.0.0.1`, `hw version` and a non-writing command work through the bridge,
   guided flashing refuses that endpoint, and pressing B or leaving PM0 closes
-  the listener and the BLE connection. Repeat after a forced BLE disconnect.
+  the listener and the BLE connection. Repeat after a forced BLE disconnect
+  and a simulated bridge BLE write error; neither may leave a selectable live
+  bridge connection.
 - [ ] Enable BWM BLE pairing over a working USB connection with a recorded
   six-digit passkey. In PM0 Connections, select the BWM `ble:` endpoint, press
   **P**, enter that passkey, and confirm the bonded BLE connection can run
@@ -162,6 +317,8 @@ verified. Do not publish an AppStore package on host evidence alone.
 - [ ] Exercise non-writing failure paths: select a mismatched firmware profile,
   an inaccessible port, and a deliberately altered staged test copy of a bundle.
   Confirm each stops before a write and leaves the current client selected.
+  In a simulated read-only `hw version` probe, change or remove the USB serial
+  or enumeration between the before/after samples; PM0 must reject the plan.
   With a simulated flasher, confirm Enter cannot answer a later prompt before
   that prompt appears, and Ctrl+C on the flash screen cannot kill a running
   image write. Prove that an unexpected PM0 UI exit does not terminate an active
@@ -188,7 +345,7 @@ verified. Do not publish an AppStore package on host evidence alone.
 - [ ] With Cardputer networking unavailable, copy a locally supplied ARM64
   bundle and adjacent `.sha256` file into `~/Documents/PM0/updates/` or
   `~/Downloads` and stage it through **Updates → Import local bundle**. Repeat
-  with a missing or altered sidecar and confirm staging stops without an
+  with a missing, altered, or differently named sidecar and confirm staging stops without an
   online lookup or active-client change. Stage a published bundle separately.
   Confirm archive and
   manifest hashes, client/catalog/firmware provenance, and all three firmware

@@ -58,6 +58,11 @@ CPU_TOOL_BINARIES = (
     "tools/mfc/card_only/staticnested_2x1nt_rf08s_1key",
     "tools/mfulc_des_brute/mfulc_des_brute",
 )
+GENERATED_LUA_MODULES = (
+    ("client/lualibs/pm3_cmd.lua", "client/pm3_cmd_h2lua.awk", "include/pm3_cmd.h"),
+    ("client/lualibs/mfc_default_keys.lua", "client/default_keys_dic2lua.awk",
+     "client/dictionaries/mfc_default_keys.dic"),
+)
 SOURCE_REPO = releases.SOURCE_REPO
 BUILDS_API = "https://api.github.com/repos/valleytechsolutions/PM0/releases/tags"
 SYSTEM_BUNDLES = Path("/usr/share/APPLaunch/apps/pm0/upstream")
@@ -68,8 +73,10 @@ PROFILES = {
 }
 MAX_BUNDLE_BYTES = 1024 * 1024 * 1024
 MAX_FILES = 50000
+MAX_SIDECAR_BYTES = 256
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_SHA256_SIDECAR = re.compile(r"([0-9a-fA-F]{64}) [ *]([^\r\n]+)")
 
 
 class BundleError(RuntimeError):
@@ -209,6 +216,21 @@ def load_manifest(root: Path, *, verify_files: bool = False, expected_sha: str |
     for name, digest in files.items():
         _safe_name(name)
         _valid_digest(digest)
+    generated_lua = data.get("generated_lua")
+    if generated_lua is not None:
+        expected = {target: (generator, input_name)
+                    for target, generator, input_name in GENERATED_LUA_MODULES}
+        if not isinstance(generated_lua, dict) or set(generated_lua) != set(expected):
+            raise BundleError("Bundle generated Lua module inventory is incomplete")
+        for target, (generator, input_name) in expected.items():
+            record = generated_lua[target]
+            if (not isinstance(record, dict)
+                    or record.get("generator") != generator
+                    or record.get("input") != input_name
+                    or record.get("sha256") != files.get(target)
+                    or record.get("generator_sha256") != files.get(generator)
+                    or record.get("input_sha256") != files.get(input_name)):
+                raise BundleError(f"Bundle generated Lua provenance disagrees with file hashes: {target}")
     features = data.get("features")
     if not isinstance(features, dict) or not all(features.get(key) is True for key in
                                                  ("bluetooth", "python_scripts", "graphics_bridge")):
@@ -305,6 +327,22 @@ def _hash_file(path: Path) -> str:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def _read_sha256_sidecar(path: Path, archive_name: str) -> str:
+    """Bind a bounded sha256sum sidecar to the exact archive it accompanies."""
+    with Path(path).open("rb") as stream:
+        raw = stream.read(MAX_SIDECAR_BYTES + 1)
+    if len(raw) > MAX_SIDECAR_BYTES:
+        raise BundleError("PM0 bundle SHA-256 sidecar is too large")
+    try:
+        lines = raw.decode("ascii").splitlines()
+    except UnicodeError as exc:
+        raise BundleError("PM0 bundle SHA-256 sidecar is not ASCII") from exc
+    match = _SHA256_SIDECAR.fullmatch(lines[0]) if len(lines) == 1 else None
+    if match is None or match.group(2) != archive_name:
+        raise BundleError("PM0 bundle SHA-256 sidecar must name the selected archive")
+    return _valid_digest(match.group(1))
 
 
 def _verify_bwm_sidecar(root: Path) -> None:
@@ -599,9 +637,8 @@ def _remote_bundle(ref: releases.SourceRef, root: Path) -> Path:
     downloads.mkdir(parents=True, exist_ok=True)
     digest_file = downloads / (name + ".sha256")
     archive = downloads / name
-    _download(digest_url, digest_file, max_bytes=256)
-    first = digest_file.read_text(encoding="ascii", errors="strict").split()[0]
-    digest = _valid_digest(first)
+    _download(digest_url, digest_file, max_bytes=MAX_SIDECAR_BYTES)
+    digest = _read_sha256_sidecar(digest_file, name)
     temp = downloads / f".{name}.{uuid4().hex}"
     try:
         _download(archive_url, temp, max_bytes=MAX_BUNDLE_BYTES)
@@ -625,7 +662,7 @@ def update(root: Path | None = None, channel: str = "master", bundle_path: Path 
         sidecar = Path(str(archive) + ".sha256")
         if not sidecar.is_file():
             raise BundleError(f"Local bundle is missing its SHA-256 sidecar: {sidecar}")
-        digest = _valid_digest(sidecar.read_text(encoding="ascii").split()[0])
+        digest = _read_sha256_sidecar(sidecar, archive.name)
         if _hash_file(archive) != digest:
             raise BundleError("Local PM0 bundle SHA-256 mismatch")
         return stage_bundle(archive, root).sha
@@ -676,6 +713,106 @@ def _verify_pm5_recovery(source: Path) -> Path:
     return image
 
 
+def _generate_lua_modules(stage: Path) -> dict[str, dict[str, str]]:
+    """Build RRG's untracked Lua modules from pinned inputs in the bundle.
+
+    Upstream's CMakeLists declares these AWK outputs, but a client binary build
+    does not necessarily create them. Missing pm3_cmd breaks commands.lua and
+    missing mfc_default_keys breaks hf_mf_keycheck.lua. Both inputs and outputs
+    are included in the bundle's file hashes.
+    """
+    if not shutil.which("awk"):
+        raise BundleError("awk is required to generate upstream Lua modules")
+    generated: dict[str, dict[str, str]] = {}
+    for target_name, generator_name, input_name in GENERATED_LUA_MODULES:
+        target = stage / target_name
+        generator, input_file = stage / generator_name, stage / input_name
+        if target.exists():
+            raise BundleError(f"Upstream now supplies {target_name}; review generated Lua module")
+        if not generator.is_file() or not input_file.is_file():
+            raise BundleError(f"Pinned Lua generator or input is missing for {target_name}")
+        result = subprocess.run(
+            ["awk", "-f", str(generator), str(input_file)],
+            cwd=stage / "client", env={**os.environ, "LC_ALL": "C"},
+            capture_output=True, check=False,
+        )
+        if result.returncode or not 100 <= len(result.stdout) <= 1024 * 1024:
+            detail = result.stderr.decode("utf-8", errors="replace").strip()
+            raise BundleError(f"Failed to generate {target_name}: {detail or 'empty or invalid output'}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(result.stdout)
+        generated[target_name] = {
+            "generator": generator_name, "generator_sha256": _hash_file(generator),
+            "input": input_name, "input_sha256": _hash_file(input_file),
+            "sha256": _hash_file(target),
+        }
+
+    smoke = stage / "client/luascripts/pm0_ci_generated_lua.lua"
+    if smoke.exists():
+        raise BundleError("Upstream now supplies the generated Lua smoke script")
+    smoke.write_text(
+        "local commands = require('pm3_cmd')\n"
+        "local keys = require('mfc_default_keys')\n"
+        "assert(type(commands) == 'table' and next(commands) ~= nil)\n"
+        "assert(type(keys) == 'table' and #keys > 0)\n"
+        "print('PM0_GENERATED_LUA_OK')\n", encoding="utf-8",
+    )
+    try:
+        result = subprocess.run(
+            [str(stage / "client/proxmark3"), "--incognito", "-f", "-c",
+             "script run pm0_ci_generated_lua.lua"],
+            cwd=stage, capture_output=True, text=True, timeout=30, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise BundleError(f"Generated Lua smoke failed: {exc}") from exc
+    finally:
+        smoke.unlink()
+    output = result.stdout + "\n" + result.stderr
+    if (result.returncode or "PM0_GENERATED_LUA_OK" not in output
+            or re.search(r"(?mi)^\[-\]\s*error\b", output)):
+        raise BundleError("Generated Lua modules did not load in the pinned client")
+    return generated
+
+
+def _finalize_catalog(stage: Path, channel: str) -> None:
+    """Reindex the complete staged client before its files are hashed.
+
+    CI's earlier catalog describes the upstream checkout. The staged bundle
+    also contains generated Lua modules, the graphics helper, and reviewed
+    PyAmiibo files, so that earlier script inventory is incomplete. Keep the
+    original command set and require every staged script file to be indexed.
+    """
+    from .catalog import build_catalog, load_catalog
+
+    stage = Path(stage).resolve()
+    try:
+        initial = load_catalog(stage / CATALOG, stage)
+        rebuilt = build_catalog(stage / "client/proxmark3", stage)
+        original_commands = {entry.path for entry in initial.entries if entry.kind == "command"}
+        commands = [entry for entry in rebuilt.entries if entry.kind == "command"]
+        if not original_commands or {entry.path for entry in commands} != original_commands:
+            raise BundleError("Final client command catalog differs from the upstream preflight")
+        if len(commands) != len(original_commands):
+            raise BundleError("Final client command catalog contains duplicate paths")
+        if rebuilt.missing_fulltext and (channel != "stable" or len(rebuilt.missing_fulltext) > 25):
+            raise BundleError(f"Final client lacks full help for {len(rebuilt.missing_fulltext)} commands")
+        expected_scripts = {
+            path.relative_to(stage / "client" / folder).as_posix(): path.relative_to(stage).as_posix()
+            for folder, suffix in (("luascripts", ".lua"), ("cmdscripts", ".cmd"),
+                                   ("pyscripts", ".py"))
+            for path in (stage / "client" / folder).rglob("*")
+            if path.is_file() and path.suffix.lower() == suffix
+        }
+        scripts = [entry for entry in rebuilt.entries if entry.kind == "script"]
+        actual_scripts = {entry.path: entry.source_file.relative_to(stage).as_posix()
+                          for entry in scripts if entry.source_file is not None}
+        if actual_scripts != expected_scripts or len(scripts) != len(expected_scripts):
+            raise BundleError("Final script catalog differs from staged script files")
+        rebuilt.save(stage / CATALOG, stage)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        raise BundleError(f"Could not finalize staged command catalog: {exc}") from exc
+
+
 def build_bundle(source: Path, profiles: dict[str, Path], out: Path,
                  ref: releases.SourceRef, *, legacy_probe_source: Path | None = None) -> Path:
     """Assemble a CI bundle from one client checkout and isolated firmware builds."""
@@ -709,6 +846,7 @@ def build_bundle(source: Path, profiles: dict[str, Path], out: Path,
             target = stage / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, target)
+        generated_lua = _generate_lua_modules(stage)
         for name in CPU_TOOL_BINARIES:
             src = source / name
             if not src.is_file() or not os.access(src, os.X_OK):
@@ -811,6 +949,7 @@ def build_bundle(source: Path, profiles: dict[str, Path], out: Path,
         patch = Path(__file__).resolve().parents[1] / "patches" / "guidummy_pm0.cpp"
         if not patch.is_file() or _hash_file(stage / GRAPH_BRIDGE) != _hash_file(patch):
             raise BundleError("Client checkout does not contain the reviewed PM0 graphics bridge")
+        _finalize_catalog(stage, ref.channel)
         files = {p.relative_to(stage).as_posix(): _hash_file(p)
                  for p in stage.rglob("*") if p.is_file()}
         manifest = {
@@ -841,6 +980,7 @@ def build_bundle(source: Path, profiles: dict[str, Path], out: Path,
                                       "source_sha256": PYAMIIBO_SOURCE_SHA256}},
             "profiles": profile_manifest,
             "tool_binaries": list(CPU_TOOL_BINARIES),
+            "generated_lua": generated_lua,
             "files": files,
         }
         if legacy_probe_source is not None:

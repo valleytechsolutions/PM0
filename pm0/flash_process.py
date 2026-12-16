@@ -154,6 +154,7 @@ class DetachedFlashSession:
                         model: str, mode: str, probe_kind: str, port: str,
                         usb_serial: str | None, usb_generation: str | None,
                         bootloader_mode: bool,
+                        processor_uid: str | None = None,
                         legacy_capacity: dict | None = None) -> None:
         if self.path is not None:
             raise RuntimeError("Flash guard must be set before starting")
@@ -166,6 +167,7 @@ class DetachedFlashSession:
             "port": port,
             "usb_serial": usb_serial,
             "usb_generation": usb_generation,
+            "processor_uid": processor_uid,
             "bootloader_mode": bootloader_mode,
             "legacy_capacity": legacy_capacity,
         }
@@ -345,6 +347,10 @@ def _verify_guard(spec: dict) -> None:
         fresh = probe_device(bundle.client, guard["port"])
         if fresh.model != guard["model"] or fresh.probe_kind != guard["probe_kind"]:
             raise RuntimeError("Flash device model or protocol changed before supervisor start")
+        if (guard["model"] == "pm5" and guard["port"].startswith(("ble:", "tcp:", "udp:"))
+                and (not guard.get("processor_uid")
+                     or fresh.processor_uid != guard["processor_uid"])):
+            raise RuntimeError("PM5 Processor Unique ID changed or is missing before wireless write")
         if (guard.get("usb_serial") and fresh.usb_serial != guard["usb_serial"] or
                 guard.get("usb_generation") and fresh.usb_generation != guard["usb_generation"]):
             raise RuntimeError("Flash device USB identity changed before supervisor start")

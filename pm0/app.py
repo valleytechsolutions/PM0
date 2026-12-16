@@ -15,27 +15,48 @@ from uuid import uuid4
 from PIL import Image, ImageDraw, ImageFont
 
 from . import __version__
-from .backend import Connection, discover_usb, find_client, probe_usb_identity, usb_access, validate_endpoint
+from .apdu import MAX_APDU_BYTES, build_apdu_commands, normalize_apdu_hex, parse_apdu_response
+from .apdu_templates import APDU_TEMPLATES
+from .backend import BluetoothDevice, Connection, discover_usb, find_client, probe_usb_identity, usb_access, validate_endpoint
 from .ble_bridge import BwmBridge
-from .connections import bluetooth_connection_choices, pair_blueshark, pair_bwm, scan_bluetooth
+from .bwm_wifi import WifiJoinResult, WifiProcessGuard, run_bwm_wifi_join, validate_bwm_wifi_settings
+from .classic_dump import ClassicDump, inspect_classic_file
+from .iclass_dump import IclassDump, inspect_iclass_file
+from .connections import (automatic_bluetooth_candidates, bluetooth_connection_choices,
+                          connect_bluetooth, pair_blueshark, pair_bwm, scan_bluetooth)
+from .controls import HELP_SCREENS, controls_text
+from .field_session import FieldSession
 from .key_activity import KeyActivity, KeyActivitySnapshot
 from .keys import Key, navigation
+from .saved_cards import export_record, export_saved_file, list_saved_files, saved_file_directories
+from .tag_records import (TagNotebook, TagRecord, clone_command, simulation_command,
+                          compare_readback, readback_command)
 from .theme import THEMES, Theme, load_theme, save_theme, settings_path
+from .workflows import (WORKFLOWS, WORKFLOW_CATEGORIES, Workflow,
+                        validate_workflow_command, workflows_by_category)
 
 
 WIDTH, HEIGHT = 320, 170
 MAX_CONSOLE_CAPTURE_BYTES = 32 * 1024 * 1024
+_PROMPT_AT_END = re.compile(r"(?:^|\n)[ \t]*(?:\[[^\]\n]+\][ \t]*)?pm3[ \t]*-->[ \t]*\Z", re.I)
+_TERMINAL_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 MENU = (
     "Connections",
     "All commands",
     "Console",
     "Key activity",
+    "Field workflows",
+    "APDU explorer",
+    "Tag notebook",
+    "Saved cards",
     "Quick actions",
     "Flash device",
     "Updates",
     "Files",
     "Themes",
     "Raw console capture",
+    "System check",
+    "Help & controls",
 )
 QUICK = (
     ("Hardware version", "hw version"),
@@ -173,7 +194,13 @@ class App:
         if not self.bundle_dirs:
             raise ValueError("At least one local bundle folder is required")
         self.endpoints = load_endpoints(self.config)
+        self.verified_bluetooth_path = self.config.with_name("bluetooth-verified.json")
+        self.verified_bluetooth = load_endpoints(self.verified_bluetooth_path)
         self.scanned = []
+        self.bluetooth_candidates = []
+        self.bluetooth_target = None
+        self._bluetooth_cancel = threading.Event()
+        self.bluetooth_setup_running = False
         self.connections: list[Connection] = []
         self.active: Connection | None = None
         self.menu_index = 0
@@ -184,9 +211,15 @@ class App:
         self.output_text = ""
         self.output_lines: list[str] = []
         self.scroll = 0
+        self.controls_lines: list[str] | None = None
+        self.controls_scroll = 0
         self.entry = ""
         self.entry_kind = ""
         self.entry_back = "catalog_detail"
+        self.bwm_wifi_ssid = ""
+        self._bwm_wifi_password: str | None = None
+        self.bwm_wifi_endpoint: str | None = None
+        self._bwm_wifi_guard: WifiProcessGuard | None = None
         self.pending_pair_address = None
         self.bridge: BwmBridge | None = None
         self.catalog = None
@@ -197,8 +230,46 @@ class App:
         self.terminal_port = None
         self.terminal_screen = None
         self.console_scroll = 0
+        self._terminal_pending_command = False
+        self._terminal_pending_output = ""
+        self._terminal_pending_echo = ""
+        self._terminal_pending_echo_seen = False
         self.key_activity = KeyActivity()
+        self.key_activity_tracking = False
         self.key_row = 0
+        self.apdu_hex = ""
+        self.apdu_command = ""
+        self.apdu_template_index = 0
+        self.selected_workflow: Workflow | None = None
+        self.workflow_category = WORKFLOW_CATEGORIES[0]
+        self.workflow_category_index = 0
+        self.workflow_index = 0
+        self.pending_workflow_command: str | None = None
+        self.workflow_return_screen = "workflow_detail"
+        self.field_session: FieldSession | None = None
+        self.field_expected_tag: TagRecord | None = None
+        self.field_verification = "unverified"
+        self.tag_store_error = None
+        try:
+            self.tag_notebook = TagNotebook(self.workspace / "tags" / "records.json",
+                                            workspace_root=self.workspace)
+            self.tag_notebook.load()
+        except (OSError, ValueError) as exc:
+            self.tag_store_error = str(exc)
+            if not hasattr(self, "tag_notebook"):
+                self.tag_notebook = TagNotebook(None)
+        self.tag_index = 0
+        self.pending_tag_action: TagRecord | None = None
+        self.pending_verification_tag: TagRecord | None = None
+        self.last_clone_tag: TagRecord | None = None
+        self.tag_return_screen = "home"
+        self.saved_file_path: Path | None = None
+        self.classic_dump: ClassicDump | None = None
+        self.classic_sector_index = 0
+        self.classic_block_index = 0
+        self.iclass_dump: IclassDump | None = None
+        self.iclass_block_index = 0
+        self.verify_return_screen = "tag_detail"
         self.flash_plan = None
         self.pending_flash_choice = None
         self.flash_session = None
@@ -256,18 +327,48 @@ class App:
         self.active = next((item for item in self.connections if item.port == previous), None)
 
     def _screen(self, name: str, index: int = 0) -> None:
+        if (self.screen in {"entry_bwm_wifi_ssid", "entry_bwm_wifi_password", "bwm_wifi_confirm"}
+                and name not in {"entry_bwm_wifi_ssid", "entry_bwm_wifi_password", "bwm_wifi_confirm"}):
+            self._clear_bwm_wifi_input()
         self.screen = name
         self.row_index = index
         self.scroll = 0
         if name == "console":
             self.console_scroll = 0
 
-    def _show_output(self, title: str, body: str, *, back: str = "home") -> None:
+    def _open_controls(self) -> None:
+        if self.busy or self.flash_session is not None:
+            return
+        measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+        self.controls_lines = _wrap(measure, controls_text(self.screen), 300)
+        self.controls_scroll = 0
+
+    def _open_diagnostics(self) -> None:
+        if self.busy:
+            return
+        from .diagnostics import collect_diagnostics
+        self._show_output("System check", "Checking local setup and bundle status…", back="home")
+        self._task("diagnostics", collect_diagnostics)
+
+    def _page_selection(self, key: Key, count: int, *, page_size: int = 5,
+                        attribute: str = "row_index") -> bool:
+        """Move a list without wrapping, including empty and shortened lists."""
+        if key.name not in {"LEFT", "RIGHT", "PAGEUP", "PAGEDOWN", "HOME", "END"}:
+            return False
+        last = max(0, count - 1)
+        current = max(0, min(getattr(self, attribute), last))
+        target = (0 if key == "HOME" else last if key == "END" else
+                  current + (-page_size if key.name in {"LEFT", "PAGEUP"} else page_size))
+        setattr(self, attribute, max(0, min(target, last)))
+        return True
+
+    def _show_output(self, title: str, body: str, *, back: str = "home",
+                     screen: str = "output") -> None:
         self.previous_screen = back
         self.output_title, self.output_text = title, body
         measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
         self.output_lines = _wrap(measure, body, 300)
-        self._screen("output")
+        self._screen(screen)
 
     def _task(self, kind: str, action: Callable) -> None:
         if self.busy:
@@ -283,16 +384,29 @@ class App:
         threading.Thread(target=worker, daemon=True).start()
 
     def _close_terminal(self) -> None:
+        self.tag_notebook.flush()
+        if self.field_session is not None:
+            self.field_session.mark_unknown()
         if self.terminal is not None:
             self.terminal.close()
         self.terminal = None
         self.terminal_port = None
         self.terminal_screen = None
         self.console_scroll = 0
+        self._terminal_pending_command = False
+        self._terminal_pending_output = ""
+        self._terminal_pending_echo = ""
+        self._terminal_pending_echo_seen = False
         self.key_activity.reset()
+        self.key_activity_tracking = False
         self.key_row = 0
 
     def close(self) -> None:
+        self._bluetooth_cancel.set()
+        self._clear_bwm_wifi_input()
+        if self._bwm_wifi_guard is not None:
+            self._bwm_wifi_guard.cancel()
+            self._bwm_wifi_guard = None
         self._close_terminal()
         self._stop_console_capture()
         if self.bridge is not None:
@@ -380,16 +494,91 @@ class App:
             self._show_output("Connection failed", str(exc))
             return False
 
-    def _run_command(self, command: str) -> None:
+    def _run_command(self, command: str, *, workflow: Workflow | None = None,
+                     expected_tag: TagRecord | None = None,
+                     result_screen: str | None = None) -> None:
         if self._ensure_terminal():
             try:
+                self.tag_notebook.begin_command(command)
                 self.key_activity.reset(command)
+                self.key_activity_tracking = self.key_activity.snapshot() is not None
                 self.key_row = 0
+                self.field_session = (FieldSession(
+                    workflow.key if workflow is not None else None,
+                    command, self.active.port if self.active else None,
+                    label=workflow.label if workflow is not None else "Key activity",
+                ) if workflow is not None or self.key_activity.snapshot() is not None else None)
+                self.field_expected_tag = expected_tag
+                self.field_verification = "unverified"
+                self._terminal_command_sent(command)
                 self.terminal.send_line(command)
-                self._screen("key_activity" if self.key_activity.snapshot() is not None else "console")
+                self._screen(result_screen or
+                             ("key_activity" if self.key_activity.snapshot() is not None else
+                              "field_activity" if workflow is not None else "console"))
             except Exception as exc:
+                self._terminal_pending_command = False
+                self._terminal_pending_output = ""
+                self._terminal_pending_echo = ""
+                self._terminal_pending_echo_seen = False
                 self.key_activity.reset()
+                self.key_activity_tracking = False
+                self.field_session = None
+                self.field_expected_tag = None
                 self._show_output("Command failed", str(exc))
+
+    def _terminal_command_sent(self, command: str | None = None) -> None:
+        """Invalidate any old displayed prompt before sending a new line."""
+        self._terminal_pending_command = True
+        self._terminal_pending_output = ""
+        self._terminal_pending_echo = re.sub(r"\s+", "", command) if command else ""
+        self._terminal_pending_echo_seen = not bool(command)
+
+    def _observe_terminal_prompt(self, chunk: str) -> None:
+        if not self._terminal_pending_command:
+            return
+        clean = _TERMINAL_ANSI.sub("", chunk).replace("\r", "\n")
+        accumulated = self._terminal_pending_output + clean
+        if (self._terminal_pending_echo and
+                self._terminal_pending_echo in re.sub(r"\s+", "", accumulated)):
+            self._terminal_pending_echo_seen = True
+        self._terminal_pending_output = accumulated[-8192:]
+        text = self._terminal_pending_output
+        prompt = _PROMPT_AT_END.search(text)
+        before_prompt = text[:prompt.start()] if prompt is not None else ""
+        if prompt is not None and before_prompt.strip() and self._terminal_pending_echo_seen:
+            self._terminal_pending_command = False
+            self._terminal_pending_output = ""
+            self._terminal_pending_echo = ""
+            self._terminal_pending_echo_seen = False
+
+    def _terminal_at_prompt(self) -> bool:
+        """Only send an explorer APDU when an existing client is idle."""
+        if self._terminal_pending_command or self.terminal_screen is None:
+            return False
+        text = "\n".join(self.terminal_screen.lines()).rstrip()
+        return bool(_PROMPT_AT_END.search(text))
+
+    def _run_apdu(self, value: str) -> None:
+        try:
+            apdu_hex = normalize_apdu_hex(value)
+            command = build_apdu_commands((apdu_hex,))[0]
+        except ValueError as exc:
+            self._show_output("Check APDU input", str(exc), back="apdu")
+            return
+        if self.active is None:
+            self._show_output("Select a Proxmark", "Choose a USB or Bluetooth connection before sending an APDU.",
+                              back="apdu")
+            return
+        workflow = next(item for item in WORKFLOWS if item.key == "hf_14a_apdu")
+        if not self._guide_available(workflow, back="apdu"):
+            return
+        if self.terminal is not None and self.terminal.alive and not self._terminal_at_prompt():
+            self._show_output("Client busy", "Wait for the upstream pm3 prompt before sending another APDU. "
+                              "Use Console to inspect or interrupt the active command.", back="apdu")
+            return
+        self.apdu_hex = apdu_hex
+        self.apdu_command = command
+        self._run_command(command, workflow=workflow, result_screen="apdu_result")
 
     def _open_catalog(self) -> None:
         if self.catalog is not None:
@@ -402,13 +591,130 @@ class App:
         self._show_output("Command catalog", "Reading the selected upstream client's command help and scripts…")
 
         def load():
-            from .catalog import build_catalog, load_catalog
+            from .catalog import build_catalog, load_reconciled_catalog
 
             source = self.client.parent.parent
             cached = source / "pm0-catalog.json"
-            return load_catalog(cached, source) if cached.is_file() else build_catalog(self.client, source)
+            return (load_reconciled_catalog(cached, source) if cached.is_file()
+                    else build_catalog(self.client, source))
 
         self._task("catalog", load)
+
+    def _guide_available(self, workflow: Workflow, *, back: str) -> bool:
+        """Check the exact selected client's bundled command catalog."""
+        if self.catalog is None:
+            if not self.client:
+                self._show_output("Client missing", "Install a verified upstream bundle before running a guide.",
+                                  back=back)
+                return False
+            source = Path(self.client).parent.parent
+            cached = source / "pm0-catalog.json"
+            try:
+                from .catalog import load_reconciled_catalog
+
+                self.catalog = load_reconciled_catalog(cached, source)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                self._show_output("Catalog unavailable",
+                                  f"Could not read the selected client's command catalog: {exc}. "
+                                  "Activate a verified PM0 bundle or use the raw console.", back=back)
+                return False
+        if self.catalog.get(workflow.command) is None:
+            self._show_output("Unavailable command",
+                              "The selected upstream client does not list this workflow command. "
+                              "Browse All commands for this version.", back=back)
+            return False
+        return True
+
+    def _clear_bwm_wifi_input(self) -> None:
+        if self.entry_kind in {"bwm_wifi_ssid", "bwm_wifi_password"}:
+            self.entry = ""
+            self.entry_kind = ""
+        self.bwm_wifi_ssid = ""
+        self._bwm_wifi_password = None
+
+    def _begin_bwm_wifi_guide(self) -> None:
+        if self.busy or self.flash_session is not None:
+            self._show_output("Client busy", "Finish the current operation before changing BWM Wi-Fi.",
+                              back="workflow_detail")
+            return
+        if self.active is None:
+            self._show_output("Select a Proxmark", "Choose a PM5 USB or direct BWM BLE connection first.",
+                              back="workflow_detail")
+            return
+        selected = self.active.port
+        if not (selected.startswith("/dev/serial/by-id/") or selected.startswith("ble:")):
+            self._show_output("Use a stable link", "Choose the PM5 USB entry under /dev/serial/by-id or its direct BWM BLE address for Wi-Fi setup.",
+                              back="workflow_detail")
+            return
+        if self.selected_workflow is None or not self._guide_available(self.selected_workflow,
+                                                                        back="workflow_detail"):
+            return
+        self._clear_bwm_wifi_input()
+        self.bwm_wifi_endpoint = None
+        self.entry = ""
+        self.entry_kind = "bwm_wifi_ssid"
+        self._screen("entry_bwm_wifi_ssid")
+
+    def _connect_bwm_wifi(self) -> None:
+        selected = self.active.port if self.active is not None else None
+        client = Path(self.client) if self.client else None
+        ssid, password = self.bwm_wifi_ssid, self._bwm_wifi_password
+        self._clear_bwm_wifi_input()
+        if self.busy or self.flash_session is not None or selected is None or client is None:
+            self._show_output("Wi-Fi setup blocked", "Choose a PM5 USB or direct BWM BLE connection and try again.",
+                              back="workflow_detail")
+            return
+        if not (selected.startswith("/dev/serial/by-id/") or selected.startswith("ble:")):
+            self._show_output("Wi-Fi setup blocked", "Choose the PM5 USB entry under /dev/serial/by-id or direct BWM BLE.",
+                              back="workflow_detail")
+            return
+        try:
+            self._close_terminal()
+        except (OSError, RuntimeError):
+            self._show_output("Wi-Fi setup blocked", "Could not release the current Proxmark session.",
+                              back="workflow_detail")
+            return
+        self._show_output("Connecting BWM Wi-Fi", "Checking the live PM5 identity, then joining the network. This can take a minute.",
+                          back="workflow_detail")
+        guard = WifiProcessGuard()
+        self._bwm_wifi_guard = guard
+
+        def action() -> WifiJoinResult:
+            try:
+                from .flash import probe_device, usb_enumeration_generation
+
+                if guard.cancelled:
+                    return WifiJoinResult(False, None, "BWM Wi-Fi setup was cancelled")
+                evidence = probe_device(client, selected)
+                if guard.cancelled:
+                    return WifiJoinResult(False, None, "BWM Wi-Fi setup was cancelled")
+                if evidence.model != "pm5" or evidence.port != selected:
+                    return WifiJoinResult(False, None, "The selected link did not identify a Proxmark 5; Wi-Fi was not changed")
+                if selected.startswith("/dev/"):
+                    current_usb = probe_usb_identity(selected)
+                    current_generation = usb_enumeration_generation(selected)
+                    if (not evidence.usb_serial or not evidence.usb_generation
+                            or current_usb.serial != evidence.usb_serial
+                            or current_generation != evidence.usb_generation):
+                        return WifiJoinResult(False, None, "The PM5 USB identity changed; Wi-Fi was not changed")
+                if guard.cancelled:
+                    return WifiJoinResult(False, None, "BWM Wi-Fi setup was cancelled")
+                return run_bwm_wifi_join(client, selected, ssid=ssid, password=password,
+                                         guard=guard)
+            except Exception:
+                # Neither a probe exception nor upstream output is safe to
+                # show alongside a credential-bearing command.
+                return WifiJoinResult(False, None, "BWM Wi-Fi setup was blocked or failed; check the selected link and Wi-Fi status")
+
+        self._task("bwm_wifi_join", action)
+
+    @staticmethod
+    def _guide_works_offline(workflow: Workflow, command: str) -> bool:
+        if workflow.key in {"hf_trace", "data_save", "data_load", "trace_load", "mf_view"}:
+            return True
+        if workflow.key in {"trace_save", "hf_mf_list", "lf_search_buffer"}:
+            return bool({"-1", "--buffer"} & set(command.split()))
+        return False
 
     def _apply_catalog_query(self) -> None:
         if self.catalog is None:
@@ -421,6 +727,36 @@ class App:
     def _scan_bluetooth(self) -> None:
         self._show_output("Bluetooth scan", "Scanning for BlueShark and PM5 BWM…")
         self._task("bluetooth", scan_bluetooth)
+
+    def _auto_bluetooth(self) -> None:
+        if self.busy:
+            return
+        if not self.client:
+            self._show_output("Bluetooth unavailable", "Install an upstream client first.", back="devices")
+            return
+        self._close_terminal()
+        self._stop_bridge()
+        self._bluetooth_cancel.clear()
+        self.bluetooth_target = None
+        self.bluetooth_setup_running = True
+        self._show_output("Connect Bluetooth", "Turn on BlueShark BTpower or the PM5 BWM. Searching nearby devices…", back="devices")
+        verified = tuple(self.verified_bluetooth)
+        self._task("bluetooth_auto_scan", lambda: automatic_bluetooth_candidates(
+            scan_bluetooth(25, fresh_only=True), verified))
+
+    def _connect_bluetooth(self, device, code: str | None = None) -> None:
+        if self.busy or self._bluetooth_cancel.is_set():
+            return
+        if not self.client:
+            self._show_output("Bluetooth unavailable", "Install an upstream client first.", back="devices")
+            return
+        self.bluetooth_target = device
+        self.bluetooth_setup_running = True
+        self._show_output("Connect Bluetooth", f"Connecting to {device.name}…", back="devices")
+        client = self.client
+        self._task("bluetooth_connect", lambda: connect_bluetooth(
+            client, device, code=code, cancelled=self._bluetooth_cancel.is_set,
+            progress=lambda message: self.results.put(("bluetooth_progress", message, None))))
 
     def _stop_bridge(self) -> None:
         bridge = self.bridge
@@ -654,9 +990,41 @@ class App:
         try:
             while True:
                 kind, value, error = self.results.get_nowait()
+                if kind in {"bluetooth_progress", "bluetooth_auto_scan", "bluetooth_connect"}:
+                    if self._bluetooth_cancel.is_set():
+                        if kind != "bluetooth_progress":
+                            self.busy = False
+                            if self.bluetooth_setup_running:
+                                self.bluetooth_setup_running = False
+                                self._show_output("Bluetooth cancelled", "Connection setup stopped. No new connection was saved.", back="devices")
+                                changed = True
+                        continue
+                    if kind == "bluetooth_progress":
+                        self._show_output("Connect Bluetooth", value, back="devices")
+                        changed = True
+                        continue
                 self.busy = False
+                if kind in {"bluetooth_auto_scan", "bluetooth_connect"}:
+                    self.bluetooth_setup_running = False
                 changed = True
                 if error:
+                    if kind == "bluetooth_connect":
+                        self.active = None
+                        hint = ("Enter to use a custom BlueShark PIN; Esc returns to Connections."
+                                if self.bluetooth_target.transport_hint == "bt" else
+                                "If BWM pairing is enabled, Enter to enter its passkey. Otherwise check power and retry. Esc returns.")
+                        self._show_output("Bluetooth not connected", error + "\n\n" + hint,
+                                          back="devices", screen="bluetooth_retry")
+                        continue
+                    if kind == "bwm_wifi_join":
+                        if self._bwm_wifi_guard is not None:
+                            self._bwm_wifi_guard.cancel()
+                            self._bwm_wifi_guard = None
+                        self._clear_bwm_wifi_input()
+                        self.bwm_wifi_endpoint = None
+                        self._show_output("BWM Wi-Fi unavailable", "The private Wi-Fi action did not finish. Check the PM5 link and Wi-Fi status before retrying.",
+                                          back="workflow_detail")
+                        continue
                     if kind == "bridge_start":
                         self._stop_bridge()
                     if kind == "flash_start_confirmed":
@@ -667,27 +1035,64 @@ class App:
                             "flash_progress" if kind.startswith("flash_reconnect") else
                             "flash" if kind.startswith("flash_") else
                             "updates" if kind in {"update", "activate"} else
-                            "devices" if kind in {"bluetooth", "pair", "pair_bwm", "bridge_start"} else "home")
+                            "devices" if kind in {"bluetooth", "bluetooth_auto_scan", "pair", "pair_bwm", "bridge_start"} else "home")
                     self._show_output(kind.replace("_", " ").title(), error, back=back)
+                elif kind == "diagnostics":
+                    from .diagnostics import format_diagnostics
+                    self._show_output("System check", format_diagnostics(value), back="home")
                 elif kind == "catalog":
                     self.catalog = value
                     self._apply_catalog_query()
                     self._screen("catalog")
+                elif kind == "bwm_wifi_join":
+                    self._bwm_wifi_guard = None
+                    self._clear_bwm_wifi_input()
+                    if isinstance(value, WifiJoinResult) and value.joined and value.endpoint:
+                        self.bwm_wifi_endpoint = value.endpoint
+                        self._show_output("BWM Wi-Fi connected",
+                                          f"The PM5 reported a Wi-Fi address. Connect at {value.endpoint}. "
+                                          "Press A to save this endpoint in Connections, or Esc to leave it unsaved.",
+                                          back="workflow_detail", screen="bwm_wifi_result")
+                    else:
+                        self.bwm_wifi_endpoint = None
+                        detail = ("The Wi-Fi action timed out. Check BWM Wi-Fi status before retrying."
+                                  if isinstance(value, WifiJoinResult) and value.timed_out else
+                                  "BWM Wi-Fi did not confirm an address. Check the PM5 link and Wi-Fi status.")
+                        self._show_output("BWM Wi-Fi not confirmed", detail, back="workflow_detail")
+                elif kind == "bluetooth_auto_scan":
+                    self.bluetooth_candidates = value
+                    self.scanned = value
+                    self.refresh()
+                    if len(value) == 1:
+                        self._connect_bluetooth(value[0])
+                    elif value:
+                        self._screen("bluetooth_choose")
+                    else:
+                        self._show_output("No Proxmark found", "Turn on BlueShark BTpower or PM5 Bluetooth, move it nearby, then try Connect Bluetooth again. Renamed modules are available through Scan Bluetooth or Add endpoint.", back="devices")
+                elif kind == "bluetooth_connect":
+                    endpoint = value.connection.port
+                    if endpoint not in self.endpoints:
+                        self.endpoints.append(endpoint)
+                        save_endpoints(self.config, self.endpoints)
+                    if endpoint not in self.verified_bluetooth:
+                        self.verified_bluetooth.append(endpoint)
+                        save_endpoints(self.verified_bluetooth_path, self.verified_bluetooth)
+                    self.refresh()
+                    self.active = value.connection
+                    self._show_output("Bluetooth connected", f"{value.connection.label}\nLive hardware identity verified.\n\nOpen Console or All commands to use your Proxmark. This connection works without Internet access.", back="home")
                 elif kind == "bluetooth":
                     self.scanned = value
                     self.refresh()
                     self._show_output("Bluetooth scan", f"Found {len(value)} device(s). Open Connections to select one.", back="devices")
                 elif kind in {"pair", "pair_bwm"}:
                     if value.paired:
-                        endpoint = f"{'ble' if kind == 'pair_bwm' else 'bt'}:{value.address}"
-                        if endpoint not in self.endpoints:
-                            self.endpoints.append(endpoint)
-                            save_endpoints(self.config, self.endpoints)
-                        self.refresh()
-                        self.active = next((item for item in self.connections if item.port == endpoint), self.active)
+                        transport = "ble" if kind == "pair_bwm" else "bt"
+                        self._bluetooth_cancel.clear()
+                        self._connect_bluetooth(BluetoothDevice(value.address,
+                            "PM5 BWM" if transport == "ble" else "BlueShark", transport, True))
                     self.pending_pair_address = None
-                    self._show_output("BWM BLE pairing" if kind == "pair_bwm" else "BlueShark pairing",
-                                      value.detail, back="devices")
+                    if not value.paired:
+                        self._show_output("Bluetooth pairing", value.detail, back="devices")
                 elif kind == "bridge_start":
                     if self.bridge is None or not self.bridge.alive or value.port != self.bridge.connection.port:
                         self._stop_bridge()
@@ -834,8 +1239,20 @@ class App:
             for event in self.terminal.poll():
                 changed = True
                 if event.kind == "output":
+                    self._observe_terminal_prompt(event.text)
                     capture_error = self._capture_console_output(event.text) or capture_error
-                    self.key_activity.feed(event.text)
+                    if self.key_activity_tracking:
+                        self.key_activity.feed(event.text)
+                    if self.field_session is not None:
+                        self.field_session.feed(event.text)
+                        if self.tag_notebook.observe(self.field_session.command, event.text):
+                            changed = True
+                        if self.field_expected_tag is not None:
+                            self.field_verification = (
+                                compare_readback(self.field_expected_tag,
+                                                 self.field_session.snapshot().raw_text,
+                                                 read_command=self.field_session.command)
+                                if self.field_session.at_prompt else "unverified")
                     if self.terminal_screen is not None:
                         previous_scroll_count = self.terminal_screen.scroll_count
                         self.terminal_screen.feed(event.text)
@@ -844,6 +1261,13 @@ class App:
                             self.console_scroll = min(len(self.terminal_screen.history), self.console_scroll + moved)
                 elif event.kind == "exit":
                     self.terminal_port = None
+                    self._terminal_pending_command = False
+                    self._terminal_pending_output = ""
+                    self._terminal_pending_echo = ""
+                    self._terminal_pending_echo_seen = False
+                    self.tag_notebook.flush()
+                    if self.field_session is not None:
+                        self.field_session.mark_unknown()
             if capture_error:
                 self._show_output("Raw capture stopped", capture_error, back="console")
         if self.flash_session is not None:
@@ -903,23 +1327,304 @@ class App:
             self._show_output("Reconnect blocked", str(exc), back="flash_progress")
 
     def handle(self, key: Key) -> None:
+        if self.controls_lines is not None:
+            if key.name in {"ESC", "ENTER"} or key.char == "?":
+                self.controls_lines = None
+                return
+            key = navigation(key)
+            last = max(0, len(self.controls_lines) - 8)
+            if key == "HOME":
+                self.controls_scroll = 0
+            elif key == "END":
+                self.controls_scroll = last
+            elif key.name in {"UP", "DOWN", "LEFT", "RIGHT", "PAGEUP", "PAGEDOWN"}:
+                step = 1 if key.name in {"UP", "DOWN"} else 8
+                direction = -1 if key.name in {"UP", "LEFT", "PAGEUP"} else 1
+                self.controls_scroll = max(0, min(last, self.controls_scroll + direction * step))
+            return
         if self.screen.startswith("entry_"):
             self._handle_entry(key)
             return
         if self.screen == "console":
             self._handle_console(key)
             return
+        if key.char == "?" and self.screen in HELP_SCREENS:
+            self._open_controls()
+            return
+        if (key == "ESC" and self.screen == "output" and self.busy
+                and self.bluetooth_setup_running):
+            self._bluetooth_cancel.set()
+            self._show_output("Cancelling Bluetooth", "Waiting for the current scan or hardware check to finish…", back="devices")
+            return
+        # C is a named Connections action. Handle it before the optional
+        # F/X/Z/C letter-arrow aliases; the real Fn+Right key remains a page key.
+        if self.screen == "devices" and key.char.lower() == "c":
+            self._auto_bluetooth()
+            return
+        if self.screen == "apdu_result":
+            if key == "ESC":
+                self.field_session = None
+                self.field_expected_tag = None
+                self._screen("console")
+            elif key == "CTRL_C" and self.terminal is not None and self.terminal.alive:
+                self.terminal.interrupt()
+            elif key.char.lower() == "s":
+                self._save_field_session("apdu_result")
+            elif key == "ENTER":
+                self.field_session = None
+                self.field_expected_tag = None
+                self._screen("apdu")
+            elif key == "UP":
+                self.scroll = max(0, self.scroll - 1)
+            elif key == "DOWN":
+                self.scroll += 1
+            elif key == "PAGEUP":
+                self.scroll = max(0, self.scroll - 8)
+            elif key == "PAGEDOWN":
+                self.scroll += 8
+            return
         if self.screen == "key_activity":
             snapshot = self.key_activity.snapshot()
             key_count = len(snapshot.keys) if snapshot is not None else 0
             if key == "ESC":
+                self.key_activity_tracking = False
+                self.field_session = None
+                self.field_expected_tag = None
                 self._screen("console")
             elif key == "CTRL_C" and self.terminal is not None and self.terminal.alive:
                 self.terminal.interrupt()
+            elif key.char.lower() == "s":
+                self._save_field_session("key_activity")
             elif key in {"UP", "DOWN", "LEFT", "RIGHT", "PAGEUP", "PAGEDOWN"}:
                 step = 2 if key in {"LEFT", "RIGHT", "PAGEUP", "PAGEDOWN"} else 1
                 direction = -1 if key in {"UP", "LEFT", "PAGEUP"} else 1
                 self.key_row = max(0, min(max(0, key_count - 1), self.key_row + direction * step))
+            return
+        if self.screen == "field_activity":
+            if key == "ESC":
+                self.tag_notebook.flush()
+                self.field_session = None
+                self.field_expected_tag = None
+                self._screen("console")
+            elif key == "CTRL_C" and self.terminal is not None and self.terminal.alive:
+                self.terminal.interrupt()
+            elif key.char.lower() == "s":
+                self._save_field_session("field_activity")
+            elif key.char.lower() == "n":
+                self.tag_return_screen = "field_activity"
+                self._screen("tags")
+            elif key.char.lower() == "v" and self.field_session is not None \
+                    and self.field_session.workflow_key in {"em_clone", "hid_clone", "indala_clone"} \
+                    and self.last_clone_tag is not None:
+                self._prepare_tag_verify(self.last_clone_tag, back="field_activity")
+            elif key == "UP":
+                self.scroll = max(0, self.scroll - 1)
+            elif key == "DOWN":
+                self.scroll += 1
+            elif key == "PAGEUP":
+                self.scroll = max(0, self.scroll - 8)
+            elif key == "PAGEDOWN":
+                self.scroll += 8
+            return
+        if self.screen == "tags":
+            records = self._tag_records()
+            if key == "ESC":
+                self._screen(self.tag_return_screen)
+            elif key.char.lower() == "s":
+                self._save_tag_notebook("tags")
+            else:
+                nav = navigation(key)
+                if nav == "UP" and records:
+                    self.row_index = (self.row_index - 1) % len(records)
+                elif nav == "DOWN" and records:
+                    self.row_index = (self.row_index + 1) % len(records)
+                elif nav.name in {"LEFT", "PAGEUP"} and records:
+                    self.row_index = max(0, self.row_index - 5)
+                elif nav.name in {"RIGHT", "PAGEDOWN"} and records:
+                    self.row_index = min(len(records) - 1, self.row_index + 5)
+                elif nav == "ENTER" and records:
+                    self.tag_index = self.row_index
+                    self._screen("tag_detail")
+            return
+        if self.screen == "tag_detail":
+            records = self._tag_records()
+            record = records[self.tag_index] if self.tag_index < len(records) else None
+            if key == "ESC":
+                self._screen("tags", self.tag_index)
+            elif key.char.lower() == "s":
+                self._save_tag_notebook("tag_detail")
+            elif key.char.lower() == "x" and record is not None:
+                self._export_tag_record(record)
+            elif key.char.lower() == "c" and record is not None:
+                self._open_tag_action(record, clone=True)
+            elif key.char.lower() == "e" and record is not None:
+                self._open_tag_action(record, clone=False)
+            elif key.char.lower() == "v" and record is not None:
+                self._prepare_tag_verify(record, back="tag_detail")
+            elif key == "UP":
+                self.scroll = max(0, self.scroll - 1)
+            elif key == "DOWN":
+                self.scroll += 1
+            return
+        if self.screen == "saved_cards":
+            nav = navigation(key)
+            if key == "ESC":
+                self._screen("home")
+            elif nav == "UP":
+                self.row_index = (self.row_index - 1) % 2
+            elif nav == "DOWN":
+                self.row_index = (self.row_index + 1) % 2
+            elif nav == "ENTER":
+                if self.row_index == 0:
+                    self.tag_return_screen = "saved_cards"
+                    self._screen("tags")
+                else:
+                    self._screen("saved_files")
+            return
+        if self.screen == "saved_files":
+            files = self._saved_files()
+            nav = navigation(key)
+            if key == "ESC":
+                self._screen("saved_cards", 1)
+            elif nav == "UP" and files:
+                self.row_index = (self.row_index - 1) % len(files)
+            elif nav == "DOWN" and files:
+                self.row_index = (self.row_index + 1) % len(files)
+            elif nav.name in {"LEFT", "PAGEUP"} and files:
+                self.row_index = max(0, self.row_index - 5)
+            elif nav.name in {"RIGHT", "PAGEDOWN"} and files:
+                self.row_index = min(len(files) - 1, self.row_index + 5)
+            elif nav == "ENTER" and files:
+                self.saved_file_path = files[self.row_index]
+                self._screen("saved_file_detail")
+            return
+        if self.screen == "saved_file_detail":
+            if key == "ESC":
+                self.classic_dump = None
+                self.iclass_dump = None
+                files = self._saved_files()
+                index = files.index(self.saved_file_path) if self.saved_file_path in files else 0
+                self._screen("saved_files", index)
+            elif key.char.lower() == "i" and self.saved_file_path is not None:
+                self._inspect_saved_classic(self.saved_file_path)
+            elif key.char.lower() == "b" and self.saved_file_path is not None:
+                self._inspect_saved_iclass(self.saved_file_path)
+            elif key.char.lower() == "x" and self.saved_file_path is not None:
+                self._export_saved_file(self.saved_file_path)
+            elif key == "UP":
+                self.scroll = max(0, self.scroll - 1)
+            elif key == "DOWN":
+                self.scroll += 1
+            return
+        if self.screen == "classic_sectors":
+            dump = self.classic_dump
+            if dump is None:
+                self._screen("saved_file_detail")
+                return
+            nav = navigation(key)
+            if key == "ESC":
+                self.classic_dump = None
+                self._screen("saved_file_detail")
+            elif nav == "UP":
+                self.classic_sector_index = max(0, self.classic_sector_index - 1)
+            elif nav == "DOWN":
+                self.classic_sector_index = min(len(dump.sectors) - 1, self.classic_sector_index + 1)
+            elif nav.name in {"LEFT", "PAGEUP"}:
+                self.classic_sector_index = max(0, self.classic_sector_index - 5)
+            elif nav.name in {"RIGHT", "PAGEDOWN"}:
+                self.classic_sector_index = min(len(dump.sectors) - 1, self.classic_sector_index + 5)
+            elif nav == "ENTER":
+                self.classic_block_index = 0
+                self._screen("classic_block")
+            return
+        if self.screen == "classic_block":
+            dump = self.classic_dump
+            if dump is None:
+                self._screen("saved_file_detail")
+                return
+            nav = navigation(key)
+            if key == "ESC":
+                self._screen("classic_sectors")
+            elif nav.name in {"LEFT", "PAGEUP"}:
+                self.classic_sector_index = max(0, self.classic_sector_index - 1)
+                self.classic_block_index = min(self.classic_block_index,
+                                               len(dump.sectors[self.classic_sector_index].blocks) - 1)
+            elif nav.name in {"RIGHT", "PAGEDOWN"}:
+                self.classic_sector_index = min(len(dump.sectors) - 1, self.classic_sector_index + 1)
+                self.classic_block_index = min(self.classic_block_index,
+                                               len(dump.sectors[self.classic_sector_index].blocks) - 1)
+            elif nav == "UP":
+                if self.classic_block_index:
+                    self.classic_block_index -= 1
+                elif self.classic_sector_index:
+                    self.classic_sector_index -= 1
+                    self.classic_block_index = len(dump.sectors[self.classic_sector_index].blocks) - 1
+            elif nav == "DOWN":
+                if self.classic_block_index < len(dump.sectors[self.classic_sector_index].blocks) - 1:
+                    self.classic_block_index += 1
+                elif self.classic_sector_index < len(dump.sectors) - 1:
+                    self.classic_sector_index += 1
+                    self.classic_block_index = 0
+            return
+        if self.screen == "iclass_blocks":
+            dump = self.iclass_dump
+            if dump is None:
+                self._screen("saved_file_detail")
+                return
+            nav = navigation(key)
+            if key == "ESC":
+                self.iclass_dump = None
+                self._screen("saved_file_detail")
+            elif nav == "UP":
+                self.iclass_block_index = max(0, self.iclass_block_index - 1)
+            elif nav == "DOWN":
+                self.iclass_block_index = min(dump.block_count - 1, self.iclass_block_index + 1)
+            elif nav.name in {"LEFT", "PAGEUP"}:
+                self.iclass_block_index = max(0, self.iclass_block_index - 5)
+            elif nav.name in {"RIGHT", "PAGEDOWN"}:
+                self.iclass_block_index = min(dump.block_count - 1, self.iclass_block_index + 5)
+            elif nav == "ENTER":
+                self._screen("iclass_block")
+            return
+        if self.screen == "iclass_block":
+            dump = self.iclass_dump
+            if dump is None:
+                self._screen("saved_file_detail")
+                return
+            nav = navigation(key)
+            if key == "ESC":
+                self._screen("iclass_blocks")
+            elif nav.name in {"LEFT", "PAGEUP"}:
+                self.iclass_block_index = max(0, self.iclass_block_index - 5)
+            elif nav.name in {"RIGHT", "PAGEDOWN"}:
+                self.iclass_block_index = min(dump.block_count - 1, self.iclass_block_index + 5)
+            elif nav == "UP":
+                self.iclass_block_index = max(0, self.iclass_block_index - 1)
+            elif nav == "DOWN":
+                self.iclass_block_index = min(dump.block_count - 1, self.iclass_block_index + 1)
+            return
+        if self.screen == "tag_verify_confirm":
+            if key == "ESC":
+                self.pending_verification_tag = None
+                self._screen(self.verify_return_screen)
+            elif key == "ENTER" and self.pending_verification_tag is not None:
+                if self.active is None:
+                    self._show_output("Select a Proxmark", "Choose a connection before readback.",
+                                      back=self.verify_return_screen)
+                    return
+                record = self.pending_verification_tag
+                self.pending_verification_tag = None
+                workflow = next(item for item in WORKFLOWS
+                                if item.command == readback_command(record))
+                if not self._guide_available(workflow, back=self.verify_return_screen):
+                    return
+                try:
+                    self._close_terminal()
+                except (OSError, RuntimeError) as exc:
+                    self._show_output("Readback blocked", f"Could not end the prior client session: {exc}",
+                                      back=self.verify_return_screen)
+                    return
+                self._run_command(workflow.command, workflow=workflow, expected_tag=record)
             return
         if self.screen == "flash_progress":
             if self.flash_session is None:
@@ -1005,6 +1710,8 @@ class App:
             return
         key = navigation(key)
         if self.screen == "home":
+            if self._page_selection(key, len(MENU), page_size=6, attribute="menu_index"):
+                return
             if key == "ESC":
                 self.done = True
             elif key == "UP":
@@ -1015,14 +1722,27 @@ class App:
                 item = MENU[self.menu_index]
                 if item == "Connections":
                     self.refresh()
-                    self._screen("devices")
+                    self._screen("devices", len(self.connections))
                 elif item == "All commands":
                     self._open_catalog()
                 elif item == "Console":
                     if self._ensure_terminal():
                         self._screen("console")
+                elif item == "System check":
+                    self._open_diagnostics()
+                elif item == "Help & controls":
+                    self._open_controls()
                 elif item == "Key activity":
                     self._screen("key_workflows")
+                elif item == "Field workflows":
+                    self._screen("workflow_categories", self.workflow_category_index)
+                elif item == "APDU explorer":
+                    self._screen("apdu")
+                elif item == "Tag notebook":
+                    self.tag_return_screen = "home"
+                    self._screen("tags")
+                elif item == "Saved cards":
+                    self._screen("saved_cards")
                 elif item == "Quick actions":
                     self._screen("quick")
                 elif item == "Flash device":
@@ -1050,8 +1770,59 @@ class App:
                                           "The upstream client continues its normal session logging.", back="home")
                 else:
                     self._screen("themes", next((i for i, value in enumerate(THEMES) if value.key == self.theme.key), 0))
+        elif self.screen == "apdu":
+            if key == "ESC":
+                self._screen("home")
+            elif key.char.lower() == "t":
+                self._screen("apdu_templates", self.apdu_template_index)
+            elif key == "ENTER":
+                self.entry, self.entry_kind = self.apdu_hex, "apdu"
+                self._screen("entry_apdu")
+        elif self.screen == "apdu_templates":
+            nav = navigation(key)
+            if key == "ESC":
+                self._screen("apdu")
+            elif nav == "UP":
+                self.apdu_template_index = max(0, self.apdu_template_index - 1)
+            elif nav == "DOWN":
+                self.apdu_template_index = min(len(APDU_TEMPLATES) - 1,
+                                               self.apdu_template_index + 1)
+            elif nav.name in {"LEFT", "PAGEUP"}:
+                self.apdu_template_index = max(0, self.apdu_template_index - 5)
+            elif nav.name in {"RIGHT", "PAGEDOWN"}:
+                self.apdu_template_index = min(len(APDU_TEMPLATES) - 1,
+                                               self.apdu_template_index + 5)
+            elif nav == "ENTER":
+                self._screen("apdu_template_detail")
+        elif self.screen == "apdu_template_detail":
+            if key == "ESC":
+                self._screen("apdu_templates", self.apdu_template_index)
+            elif key == "ENTER":
+                self.entry = APDU_TEMPLATES[self.apdu_template_index].apdu_hex
+                self.entry_kind = "apdu"
+                self._screen("entry_apdu")
+        elif self.screen == "bluetooth_choose":
+            if self._page_selection(key, len(self.bluetooth_candidates)):
+                return
+            if key == "ESC":
+                self._screen("devices")
+            elif key == "UP" and self.bluetooth_candidates:
+                self.row_index = (self.row_index - 1) % len(self.bluetooth_candidates)
+            elif key == "DOWN" and self.bluetooth_candidates:
+                self.row_index = (self.row_index + 1) % len(self.bluetooth_candidates)
+            elif key == "ENTER" and self.bluetooth_candidates:
+                self._connect_bluetooth(self.bluetooth_candidates[self.row_index])
+        elif self.screen == "bluetooth_retry":
+            if key == "ESC":
+                self._screen("devices")
+            elif key == "ENTER" and self.bluetooth_target:
+                self.entry = "1234" if self.bluetooth_target.transport_hint == "bt" else "123456"
+                self.entry_kind = "bluetooth_code"
+                self._screen("entry_pin")
         elif self.screen == "devices":
             options = self._device_options()
+            if self._page_selection(key, len(options)):
+                return
             if key == "ESC":
                 self._screen("home")
             elif key == "UP":
@@ -1066,6 +1837,13 @@ class App:
                         self.pending_pair_address = found.address
                         self.entry, self.entry_kind = "1234", "pin"
                         self._screen("entry_pin")
+                    elif selected.kind in {"bt", "ble"}:
+                        self._close_terminal()
+                        self._stop_bridge()
+                        self._bluetooth_cancel.clear()
+                        self._connect_bluetooth(BluetoothDevice(
+                            selected.port.split(":", 1)[1], selected.label, selected.kind,
+                            found.paired if found else True))
                     else:
                         self._close_terminal()
                         if (self.bridge is not None and self.bridge.alive
@@ -1076,6 +1854,8 @@ class App:
                             self.endpoints.append(selected.port)
                             save_endpoints(self.config, self.endpoints)
                         self._screen("home")
+                elif options[self.row_index] == "Connect Bluetooth":
+                    self._auto_bluetooth()
                 elif options[self.row_index] == "Scan Bluetooth":
                     self._scan_bluetooth()
                 elif options[self.row_index] == "Refresh USB":
@@ -1107,6 +1887,9 @@ class App:
                 if selected.port in self.endpoints:
                     self.endpoints.remove(selected.port)
                     save_endpoints(self.config, self.endpoints)
+                    if selected.port in self.verified_bluetooth:
+                        self.verified_bluetooth.remove(selected.port)
+                        save_endpoints(self.verified_bluetooth_path, self.verified_bluetooth)
                     self.refresh()
             elif key.char.lower() == "i" and self.row_index < len(self.connections):
                 item = self.connections[self.row_index]
@@ -1114,16 +1897,14 @@ class App:
                     identity, access = probe_usb_identity(item.port), usb_access(item.port)
                     self._show_output("USB identity", f"{identity.product or 'Unknown product'}\n{identity.model_hint} ({identity.confidence})\n{access.detail}", back="devices")
         elif self.screen == "catalog":
+            if self._page_selection(key, len(self.catalog_entries)):
+                return
             if key == "ESC":
                 self._screen("home")
             elif key == "UP" and self.catalog_entries:
                 self.row_index = (self.row_index - 1) % len(self.catalog_entries)
             elif key == "DOWN" and self.catalog_entries:
                 self.row_index = (self.row_index + 1) % len(self.catalog_entries)
-            elif key.name in {"PAGEUP", "LEFT"} and self.catalog_entries:
-                self.row_index = max(0, self.row_index - 5)
-            elif key.name in {"PAGEDOWN", "RIGHT"} and self.catalog_entries:
-                self.row_index = min(len(self.catalog_entries) - 1, self.row_index + 5)
             elif key == "ENTER" and self.catalog_entries:
                 self.selected_command = self.catalog_entries[self.row_index]
                 self._screen("catalog_detail")
@@ -1133,7 +1914,18 @@ class App:
         elif self.screen == "catalog_detail":
             if key == "ESC":
                 self._screen("catalog")
-            elif key == "ENTER" and self.selected_command:
+            elif (key == "ENTER" and self.selected_command
+                  and self.selected_command.path == "pm5 bwm wifi on"
+                  and self.selected_command.kind == "command"):
+                guide = next(item for item in WORKFLOWS if item.key == "bwm_wifi_join")
+                self.selected_workflow = guide
+                self.workflow_category = "Advanced"
+                self.workflow_category_index = WORKFLOW_CATEGORIES.index("Advanced")
+                self.workflow_index = workflows_by_category("Advanced").index(guide)
+                self._screen("workflow_detail")
+                self._begin_bwm_wifi_guide()
+            elif (key == "ENTER" and self.selected_command
+                  and self.selected_command.script_execution != "library_only"):
                 self.entry, self.entry_kind = self.selected_command.command_line, "command"
                 self.entry_back = "catalog_detail"
                 self._screen("entry_command")
@@ -1156,6 +1948,105 @@ class App:
                     self.entry, self.entry_kind = options[self.row_index][1], "command"
                     self.entry_back = "key_workflows"
                     self._screen("entry_command")
+        elif self.screen == "workflow_categories":
+            if key == "ESC":
+                self._screen("home")
+            elif key == "UP":
+                self.row_index = (self.row_index - 1) % len(WORKFLOW_CATEGORIES)
+            elif key == "DOWN":
+                self.row_index = (self.row_index + 1) % len(WORKFLOW_CATEGORIES)
+            elif key.name in {"PAGEUP", "LEFT"}:
+                self.row_index = max(0, self.row_index - 5)
+            elif key.name in {"PAGEDOWN", "RIGHT"}:
+                self.row_index = min(len(WORKFLOW_CATEGORIES) - 1, self.row_index + 5)
+            elif key == "ENTER":
+                self.workflow_category_index = self.row_index
+                self.workflow_category = WORKFLOW_CATEGORIES[self.row_index]
+                self._screen("workflow_list")
+        elif self.screen == "workflow_list":
+            guides = workflows_by_category(self.workflow_category)
+            if key == "ESC":
+                self._screen("workflow_categories", self.workflow_category_index)
+            elif key == "UP":
+                self.row_index = (self.row_index - 1) % len(guides)
+            elif key == "DOWN":
+                self.row_index = (self.row_index + 1) % len(guides)
+            elif key.name in {"PAGEUP", "LEFT"}:
+                self.row_index = max(0, self.row_index - 5)
+            elif key.name in {"PAGEDOWN", "RIGHT"}:
+                self.row_index = min(len(guides) - 1, self.row_index + 5)
+            elif key == "ENTER":
+                self.workflow_index = self.row_index
+                self.selected_workflow = guides[self.row_index]
+                self.workflow_return_screen = "workflow_detail"
+                self.pending_tag_action = None
+                self._screen("workflow_detail")
+        elif self.screen == "workflow_detail":
+            if key == "ESC":
+                self._screen("workflow_list", self.workflow_index)
+            elif key == "UP":
+                self.scroll = max(0, self.scroll - 1)
+            elif key == "DOWN":
+                self.scroll += 1
+            elif key == "PAGEUP":
+                self.scroll = max(0, self.scroll - 8)
+            elif key == "PAGEDOWN":
+                self.scroll += 8
+            elif key == "ENTER" and self.selected_workflow is not None:
+                if self.selected_workflow.key == "bwm_wifi_join":
+                    self._begin_bwm_wifi_guide()
+                else:
+                    self.entry = self.selected_workflow.prefill
+                    self.entry_kind = "workflow_command"
+                    self._screen("entry_workflow_command")
+        elif self.screen == "bwm_wifi_confirm":
+            if key == "ESC":
+                self._clear_bwm_wifi_input()
+                self._screen("workflow_detail")
+            elif key == "ENTER":
+                self._connect_bwm_wifi()
+        elif self.screen == "bwm_wifi_result":
+            if key == "ESC":
+                self.bwm_wifi_endpoint = None
+                self._screen("workflow_detail")
+            elif key.char.lower() == "a" and self.bwm_wifi_endpoint is not None:
+                endpoint = self.bwm_wifi_endpoint
+                self.bwm_wifi_endpoint = None
+                try:
+                    if endpoint not in self.endpoints:
+                        updated = [*self.endpoints, endpoint]
+                        save_endpoints(self.config, updated)
+                        self.endpoints = updated
+                except OSError:
+                    self._show_output("Endpoint not saved", "Could not save the reported Wi-Fi endpoint. It can be added later in Connections.",
+                                      back="workflow_detail")
+                    return
+                self.refresh()
+                self._show_output("BWM endpoint saved", f"Saved {endpoint} in Connections. Select it when you want to use PM5 over Wi-Fi.",
+                                  back="workflow_detail")
+            elif key == "UP":
+                self.scroll = max(0, self.scroll - 1)
+            elif key == "DOWN":
+                self.scroll += 1
+        elif self.screen == "workflow_confirm":
+            if key == "ESC":
+                self.pending_workflow_command = None
+                self.pending_tag_action = None
+                self._screen(self.workflow_return_screen)
+            elif key == "UP":
+                self.scroll = max(0, self.scroll - 1)
+            elif key == "DOWN":
+                self.scroll += 1
+            elif key == "ENTER" and self.pending_workflow_command is not None:
+                command = self.pending_workflow_command
+                self.pending_workflow_command = None
+                if self.selected_workflow is not None and self.selected_workflow.impact == "write":
+                    self.last_clone_tag = (self.pending_tag_action
+                                           if self.pending_tag_action is not None
+                                           and command == clone_command(self.pending_tag_action)
+                                           else None)
+                self.pending_tag_action = None
+                self._run_command(command, workflow=self.selected_workflow)
         elif self.screen == "quick":
             if key == "ESC":
                 self._screen("home")
@@ -1279,6 +2170,8 @@ class App:
                         self._show_output("Rollback", str(exc), back="updates")
         elif self.screen == "bundle_picker":
             bundles = self.bundle_entries
+            if self._page_selection(key, len(bundles)):
+                return
             if key == "ESC":
                 self._screen("updates", 2)
             elif key.char.lower() == "r":
@@ -1304,6 +2197,8 @@ class App:
                 self._activate_staged(offline=True)
         elif self.screen == "files":
             files = self._files()
+            if self._page_selection(key, len(files)):
+                return
             if key == "ESC":
                 if self.file_dir == self.file_root:
                     self._screen("home")
@@ -1338,6 +2233,8 @@ class App:
                         body = f"Could not read {selected}: {exc}"
                     self._show_output(selected.name, body, back="files")
         elif self.screen == "themes":
+            if self._page_selection(key, len(THEMES)):
+                return
             if key == "ESC":
                 self._screen("home")
             elif key == "UP":
@@ -1385,7 +2282,15 @@ class App:
         elif key == "BACKSPACE":
             self.terminal.send("\x7f")
         elif key == "ENTER":
-            self.terminal.send("\r")
+            self._terminal_command_sent()
+            try:
+                self.terminal.send("\r")
+            except Exception:
+                self._terminal_pending_command = False
+                self._terminal_pending_output = ""
+                self._terminal_pending_echo = ""
+                self._terminal_pending_echo_seen = False
+                raise
         elif key in {"LEFT", "RIGHT"}:
             sequence = {"RIGHT": "C", "LEFT": "D"}[key.name]
             self.terminal.send("\x1b[" + sequence)
@@ -1410,12 +2315,49 @@ class App:
 
     def _handle_entry(self, key: Key) -> None:
         if key == "ESC":
-            target = {"search": "catalog", "pin": "devices", "bwm_passkey": "devices",
-                      "endpoint": "devices", "command": self.entry_back}.get(self.entry_kind, "home")
+            if self.entry_kind in {"bwm_wifi_ssid", "bwm_wifi_password"}:
+                self._clear_bwm_wifi_input()
+                self._screen("workflow_detail")
+                return
+            if self.entry_kind == "bluetooth_code":
+                self.entry = ""
+            target = {"search": "catalog", "pin": "devices", "bwm_passkey": "devices", "bluetooth_code": "devices",
+                      "endpoint": "devices", "command": self.entry_back,
+                      "workflow_command": self.workflow_return_screen,
+                      "apdu": "apdu"}.get(self.entry_kind, "home")
             self._screen(target)
         elif key == "BACKSPACE":
             self.entry = self.entry[:-1]
         elif key == "ENTER":
+            if self.entry_kind == "bwm_wifi_ssid":
+                ssid = self.entry
+                try:
+                    validate_bwm_wifi_settings(ssid, None)
+                except ValueError as exc:
+                    self._clear_bwm_wifi_input()
+                    self._show_output("Check network name", str(exc), back="workflow_detail")
+                    return
+                self.bwm_wifi_ssid = ssid
+                self.entry = ""
+                self.entry_kind = "bwm_wifi_password"
+                self._screen("entry_bwm_wifi_password")
+                return
+            if self.entry_kind == "bwm_wifi_password":
+                password = self.entry if self.entry else None
+                self.entry = ""
+                try:
+                    validate_bwm_wifi_settings(self.bwm_wifi_ssid, password)
+                except ValueError as exc:
+                    self._clear_bwm_wifi_input()
+                    self._show_output("Check Wi-Fi input", str(exc), back="workflow_detail")
+                    return
+                self._bwm_wifi_password = password
+                credential = "supplied; hidden" if password is not None else "none; open network"
+                self._show_output("Connect BWM Wi-Fi",
+                                  f"Network: {self.bwm_wifi_ssid}\nPassword: {credential}\nTCP port: 18888\n\n"
+                                  "Enter to check live PM5 identity and connect, or Esc to cancel.",
+                                  back="workflow_detail", screen="bwm_wifi_confirm")
+                return
             value = self.entry.strip()
             if self.entry_kind == "search":
                 self.catalog_query = value
@@ -1433,6 +2375,10 @@ class App:
                     self._screen("home")
                 except (TypeError, ValueError) as exc:
                     self._show_output("Invalid endpoint", str(exc), back="devices")
+            elif self.entry_kind == "bluetooth_code":
+                self.entry = ""
+                if self.bluetooth_target:
+                    self._connect_bluetooth(self.bluetooth_target, value)
             elif self.entry_kind in {"pin", "bwm_passkey"}:
                 address = self.pending_pair_address
                 if not address:
@@ -1446,18 +2392,149 @@ class App:
                     self._task("pair", lambda: pair_blueshark(address, value))
             elif self.entry_kind == "command" and value:
                 self._run_command(value)
-        elif (key.char and (self.entry_kind == "command" or len(self.entry) < 512)
+            elif self.entry_kind == "apdu":
+                self._run_apdu(value)
+            elif self.entry_kind == "workflow_command" and self.selected_workflow is not None:
+                workflow = self.selected_workflow
+                try:
+                    command = validate_workflow_command(workflow, value)
+                except ValueError as exc:
+                    self._show_output("Check workflow input", str(exc), back=self.workflow_return_screen)
+                    return
+                if self.active is None and not self._guide_works_offline(workflow, command):
+                    self._show_output("Select a Proxmark", "Choose the USB or Bluetooth connection in Connections before running this workflow.", back=self.workflow_return_screen)
+                    return
+                if not self._guide_available(workflow, back=self.workflow_return_screen):
+                    return
+                if workflow.requires_confirmation:
+                    self.pending_workflow_command = command
+                    action = {"write": "change the target device or card", "simulate": "emulate a tag",
+                              "test": "send an active command"}[workflow.impact]
+                    self._show_output("Confirm field action", f"This will {action} using the selected Proxmark.\n\n{command}\n\nPress Enter to run; Esc cancels.", back=self.workflow_return_screen)
+                    self.screen = "workflow_confirm"
+                else:
+                    self._run_command(command, workflow=workflow)
+        elif (key.char and (self.entry_kind == "command" or
+                            len(self.entry) < (MAX_APDU_BYTES * 3 if self.entry_kind == "apdu" else
+                                               63 if self.entry_kind == "bwm_wifi_password" else 512))
               and ord(key.char[0]) >= 32):
             self.entry += key.char
 
     def _device_options(self) -> list[str]:
-        return [item.label for item in self.connections] + ["Refresh USB", "Scan Bluetooth", "Add endpoint", "Use offline console"]
+        return [item.label for item in self.connections] + ["Connect Bluetooth", "Refresh USB", "Scan Bluetooth", "Add endpoint", "Use offline console"]
 
     def _key_workflow_options(self) -> list[tuple[str, str | None]]:
         options: list[tuple[str, str | None]] = []
         if self.key_activity.snapshot() is not None:
             options.append(("View last activity", None))
         return options + list(KEY_WORKFLOWS)
+
+    def _tag_records(self) -> list[TagRecord]:
+        return sorted(self.tag_notebook.records, key=lambda item: item.last_seen, reverse=True)
+
+    def _saved_file_dirs(self) -> tuple[Path, ...]:
+        return saved_file_directories(Path.home(), self.workspace)
+
+    def _saved_files(self) -> list[Path]:
+        return list_saved_files(self._saved_file_dirs())
+
+    def _inspect_saved_classic(self, source: Path) -> None:
+        try:
+            dump = inspect_classic_file(source, allowed_directories=self._saved_file_dirs())
+        except (OSError, ValueError) as exc:
+            self._show_output("Inspect unavailable", str(exc), back="saved_file_detail")
+            return
+        self.classic_dump = dump
+        self.classic_sector_index = 0
+        self.classic_block_index = 0
+        self._screen("classic_sectors")
+
+    def _inspect_saved_iclass(self, source: Path) -> None:
+        try:
+            dump = inspect_iclass_file(source, allowed_directories=self._saved_file_dirs())
+        except (OSError, ValueError) as exc:
+            self._show_output("Inspect unavailable", str(exc), back="saved_file_detail")
+            return
+        self.iclass_dump = dump
+        self.iclass_block_index = 0
+        self._screen("iclass_blocks")
+
+    def _export_tag_record(self, record: TagRecord) -> None:
+        try:
+            path = export_record(record, self.workspace)
+        except (OSError, ValueError) as exc:
+            self._show_output("Export failed", str(exc), back="tag_detail")
+        else:
+            self._show_output("ID exported", f"PM0 observation: {path}\n"
+                              "This is an identifier and its source evidence, not a memory dump.",
+                              back="tag_detail")
+
+    def _export_saved_file(self, source: Path) -> None:
+        try:
+            path, digest = export_saved_file(source, self._saved_file_dirs(), self.workspace)
+        except (OSError, ValueError) as exc:
+            self._show_output("Export failed", str(exc), back="saved_file_detail")
+        else:
+            self._show_output("File exported", f"Exact copy: {path}\nSHA-256: {digest}\n"
+                              "The adjacent .sha256 file verifies its bytes. No card format conversion was made.",
+                              back="saved_file_detail")
+
+    def _save_tag_notebook(self, back: str) -> None:
+        if self.tag_store_error is not None:
+            self._show_output("Tag save blocked", "The existing notebook could not be loaded. Inspect its file in Files before saving new records: " + self.tag_store_error, back=back)
+            return
+        try:
+            path = self.tag_notebook.save()
+        except (OSError, ValueError) as exc:
+            self._show_output("Tag save failed", str(exc), back=back)
+        else:
+            limit = " The 500-record limit was reached; later new IDs were not recorded." if self.tag_notebook.overflowed else ""
+            self._show_output("Tags saved", f"Saved {len(self.tag_notebook.records)} tag records to {path}. The file may contain credential IDs.{limit}", back=back)
+
+    def _save_field_session(self, back: str) -> None:
+        if self.field_session is None:
+            self._show_output("Nothing to save", "Run a field workflow first.", back=back)
+            return
+        try:
+            session_path = self.field_session.save(self.workspace)
+        except (OSError, ValueError) as exc:
+            self._show_output("Session save failed", str(exc), back=back)
+            return
+        detail = (f"Session text: {session_path}\n"
+                  "Use Tag notebook > S to save observed IDs. Binary trace and sample data need "
+                  "upstream trace save or data save commands.")
+        self._show_output("Field session saved", detail, back=back)
+
+    def _open_tag_action(self, record: TagRecord, *, clone: bool) -> None:
+        command = clone_command(record) if clone else simulation_command(record)
+        if command is None:
+            self._show_output("No supported command", "This record does not contain enough verified data for that action. Use All commands to inspect the upstream options.", back="tag_detail")
+            return
+        workflow = next((item for item in WORKFLOWS
+                         if command == item.command or command.startswith(item.command + " ")), None)
+        if workflow is None:
+            self._show_output("No guided command", "This tag format has no matching guided workflow in the current PM0 build.", back="tag_detail")
+            return
+        self.selected_workflow = workflow
+        self.workflow_return_screen = "tag_detail"
+        self.pending_tag_action = record if clone else None
+        self.entry = command
+        self.entry_kind = "workflow_command"
+        self._screen("entry_workflow_command")
+
+    def _prepare_tag_verify(self, record: TagRecord, *, back: str) -> None:
+        self.pending_verification_tag = record
+        self.verify_return_screen = back
+        if record.protocol == "ISO14443A":
+            detail = ("Place one card on the HF antenna. Enter runs hf 14a reader and "
+                      "compares its reported UID with this saved record. The current client "
+                      "session will close first; finish its command before continuing. Esc cancels.")
+        else:
+            detail = ("Remove the original tag. Place only the candidate tag on the LF antenna. "
+                      "Enter starts a fresh client session and runs lf search to compare its "
+                      "reported ID. Finish the current command first; Esc cancels.")
+        self._show_output("Read back tag ID", detail, back=back)
+        self.screen = "tag_verify_confirm"
 
     def _files(self) -> list[Path]:
         try:
@@ -1491,30 +2568,82 @@ class App:
         image = Image.new("RGB", (WIDTH, HEIGHT), t.background)
         draw = ImageDraw.Draw(image)
         draw.rectangle((0, 0, WIDTH, 23), fill=t.panel)
-        draw.ellipse((7, 5, 12, 10), fill=t.accent)
-        draw.ellipse((15, 2, 20, 7), fill=t.accent)
-        draw.ellipse((23, 5, 28, 10), fill=t.accent)
-        draw.line(((9, 10), (12, 16)), fill=t.accent, width=2)
-        draw.line(((17, 7), (17, 16)), fill=t.accent, width=2)
-        draw.line(((25, 10), (22, 16)), fill=t.accent, width=2)
-        draw.line(((11, 16), (23, 16)), fill=t.accent, width=2)
-        draw.line(((13, 19), (21, 19)), fill=t.accent, width=2)
-        draw.text((34, 4), "PM0", font=TITLE, fill=t.accent)
+        draw.rounded_rectangle((2, 1, 76, 22), radius=4, fill="#080808",
+                               outline="#F5B72E", width=1)
+        # A compact, pixel-aligned version of the three-point PM0 crown.
+        draw.polygon(((6, 6), (12, 13), (17, 6), (22, 13), (28, 6),
+                      (28, 19), (6, 19)), fill="#F5B72E")
+        draw.line(((7, 15), (27, 15)), fill="#080808", width=2)
+        draw.rectangle((30, 4, 72, 19), fill="#F5B72E")
+        draw.text((34, 4), "PM0", font=TITLE, fill="#080808")
         status = self.active.label if self.active else "Offline"
         draw.text((83, 6), _fit(draw, status, 175, SMALL), font=SMALL, fill=t.muted)
         draw.text((269, 6), __version__, font=SMALL, fill=t.muted)
+        if self.controls_lines is not None:
+            self._title(draw, "Help & controls")
+            visible = self.controls_lines[self.controls_scroll:self.controls_scroll + 8]
+            for index, line in enumerate(visible):
+                draw.text((8, 48 + 13 * index), line, font=SMALL, fill=t.text)
+            self._footer(draw, "Arrows scroll/page  Esc returns")
+            return image
         if self.screen == "home":
             choices = ["Stop raw capture" if item == "Raw console capture" and self.capture_stream is not None
                        else item for item in MENU]
-            self._list(draw, choices, self.menu_index, top=30, row_height=19, visible=6)
-            self._footer(draw, "Up/Down  Enter  Esc exit")
+            self._list(draw, choices, self.menu_index, top=30, row_height=19, visible=6, page_aligned=True)
+            self._footer(draw, "Left/Right page  Enter  ? help")
+        elif self.screen == "apdu":
+            self._title(draw, "APDU explorer")
+            lines = ["ISO14443-4 · one command at a time",
+                     "RRG selects the card for each APDU.",
+                     "Enter hex or press T for examples.",
+                     "Selected: " + (self.active.label if self.active else "no Proxmark")]
+            if self.apdu_hex:
+                lines.append("Last: " + self.apdu_hex)
+            self._text_lines(draw, _wrap(draw, "\n".join(lines), 300), top=48, visible=8)
+            self._footer(draw, "Enter type  T examples  Esc home")
+        elif self.screen == "apdu_templates":
+            self._title(draw, "APDU examples")
+            self._list(draw, [item.name for item in APDU_TEMPLATES],
+                       self.apdu_template_index, top=47, row_height=20,
+                       visible=5, page_aligned=True)
+            self._footer(draw, "Left/Right page  Enter inspect")
+        elif self.screen == "apdu_template_detail":
+            item = APDU_TEMPLATES[self.apdu_template_index]
+            self._title(draw, item.name)
+            detail = (f"APDU: {item.apdu_hex}\n{item.description}\n\n"
+                      "This sends one command. Some examples need application context "
+                      "and may fail in single-command mode. Review and edit before sending.")
+            self._text_lines(draw, _wrap(draw, detail, 300), top=47, visible=8)
+            self._footer(draw, "Enter edit hex  Esc examples")
+        elif self.screen == "apdu_result":
+            self._title(draw, "APDU response")
+            snapshot = (self.field_session.snapshot() if self.field_session is not None
+                        and self.field_session.command == self.apdu_command else None)
+            response = parse_apdu_response(snapshot.raw_text) if snapshot is not None else None
+            lines = ["Request: " + self.apdu_hex]
+            if response is None:
+                lines.append("Waiting for an explicit upstream response")
+            else:
+                lines.extend(("Status: " + response.status_word +
+                              (" · " + response.status_description if response.status_description else ""),
+                              "Response: " + response.response_hex))
+            lines.extend(("", "Raw upstream output:"))
+            lines.extend(snapshot.lines if snapshot is not None else ("No output yet",))
+            self._text_lines(draw, _wrap(draw, "\n".join(lines), 300), top=47, visible=8)
+            self._footer(draw, "Enter another  S save  Esc raw")
+        elif self.screen == "bluetooth_choose":
+            self._title(draw, "Choose your Proxmark")
+            labels = [f"{'BlueShark' if item.transport_hint == 'bt' else 'PM5 BWM'} · {item.address[-5:]}"
+                      for item in self.bluetooth_candidates]
+            self._list(draw, labels, self.row_index, top=47, row_height=20, visible=5, page_aligned=True)
+            self._footer(draw, "Enter connect  Esc back")
         elif self.screen == "devices":
             self._title(draw, "Connections")
-            self._list(draw, self._device_options(), self.row_index, top=47, row_height=20, visible=5)
+            self._list(draw, self._device_options(), self.row_index, top=47, row_height=20, visible=5, page_aligned=True)
             selected = self.connections[self.row_index] if self.row_index < len(self.connections) else None
             self._footer(draw, "Enter select  P pair  B bridge" if selected and selected.kind == "ble"
                          else "Enter select  B stop bridge" if selected and selected.kind == "bridge"
-                         else "Enter select  I info  D remove")
+                         else "C connect BT  Enter  ? help")
         elif self.screen == "catalog":
             self._title(draw, f"Commands {len(self.catalog_entries)}" + (f" · {self.catalog_query}" if self.catalog_query else ""))
             names = [item.path if item.kind == "command" else f"{item.kind}: {item.path}" for item in self.catalog_entries]
@@ -1531,9 +2660,16 @@ class App:
                                 "Needs Proxmark connection" if item.available_offline is False else
                                 "Offline use unverified")
                 details = availability + "\n" + item.summary + "\n" + item.help_text
+                if item.kind == "command" and item.path == "pm5 bwm wifi on":
+                    details = ("Enter opens masked Wi-Fi setup. The raw upstream console echoes "
+                               "password commands.\n" + details)
             lines = _wrap(draw, details, 300)
             self._text_lines(draw, lines, top=48, visible=8)
-            self._footer(draw, "Enter edit/run  Up/Down help")
+            self._footer(draw, "Library only  Up/Down help  Esc back" if item is not None
+                         and item.script_execution == "library_only" else
+                         "Enter masked setup  Up/Down help" if item is not None
+                         and item.kind == "command" and item.path == "pm5 bwm wifi on" else
+                         "Enter edit/run  Up/Down help")
         elif self.screen == "console":
             title = f"Console ↑{self.console_scroll}" if self.console_scroll else "Interactive console"
             self._title(draw, title)
@@ -1543,11 +2679,167 @@ class App:
                          "Up scroll  Ctrl+P/N hist  Esc home")
         elif self.screen == "key_activity":
             self._render_key_activity(draw)
+        elif self.screen == "field_activity":
+            snapshot = self.field_session.snapshot() if self.field_session is not None else None
+            self._title(draw, snapshot.label if snapshot else "Field activity")
+            if snapshot is None:
+                lines = ["No active field workflow."]
+            else:
+                state = {"running": "Live output", "recorded": "Saved text",
+                         "unknown": "Client closed"}.get(snapshot.status, "Output")
+                lines = [f"{state} · {snapshot.bytes_seen} bytes", snapshot.summary]
+                if self.field_expected_tag is not None:
+                    lines.append("ID readback: " + self.field_verification)
+                for finding in snapshot.findings:
+                    if finding != snapshot.summary:
+                        lines.append(finding)
+                if snapshot.truncated:
+                    lines.append("Session text limited to 256 KiB")
+                if self.tag_notebook.overflowed:
+                    lines.append("Tag notebook full: 500 records")
+                lines.extend(("", *snapshot.lines[-5:]))
+            self._text_lines(draw, _wrap(draw, "\n".join(lines), 300), top=48, visible=8)
+            footer = ("S save text  V readback  N tags  Esc raw"
+                      if snapshot is not None and snapshot.workflow_key in {"em_clone", "hid_clone", "indala_clone"}
+                      and self.last_clone_tag is not None else
+                      "S save text  N tags  Ctrl+C stop  Esc raw")
+            self._footer(draw, footer)
         elif self.screen == "key_workflows":
             self._title(draw, "Key workflows")
             self._list(draw, [item[0] for item in self._key_workflow_options()], self.row_index,
                        top=47, row_height=20, visible=5)
             self._footer(draw, "Enter edit command  Esc home")
+        elif self.screen == "workflow_categories":
+            self._title(draw, "Field workflows")
+            self._list(draw, [f"{category}  ({len(workflows_by_category(category))})"
+                              for category in WORKFLOW_CATEGORIES], self.row_index,
+                       top=47, row_height=20, visible=5, page_aligned=True)
+            self._footer(draw, "Left/Right page  Enter category")
+        elif self.screen == "workflow_list":
+            self._title(draw, self.workflow_category)
+            self._list(draw, [item.label for item in workflows_by_category(self.workflow_category)], self.row_index,
+                       top=47, row_height=20, visible=5, page_aligned=True)
+            self._footer(draw, "Left/Right page  Enter guide")
+        elif self.screen == "workflow_detail":
+            workflow = self.selected_workflow
+            self._title(draw, workflow.label if workflow else "Workflow")
+            if workflow is not None:
+                details = (workflow.description + "\n\nExact RRG command: " + workflow.command +
+                           "\n" + workflow.input_hint + "\n\nRuns on selected connection.")
+                self._text_lines(draw, _wrap(draw, details, 300), top=48, visible=8)
+            self._footer(draw, "Enter edit/run  Up/Down read")
+        elif self.screen == "tags":
+            title = ("Tag notebook !" if self.tag_store_error else
+                     "Tag notebook · FULL" if self.tag_notebook.overflowed else "Tag notebook")
+            self._title(draw, title)
+            records = self._tag_records()
+            if records:
+                labels = [f"{record.protocol} {record.identifier} · {record.count}"
+                          for record in records]
+                self._list(draw, labels, self.row_index, top=47, row_height=20,
+                           visible=5, page_aligned=True)
+            else:
+                draw.text((8, 55), "Saved tag file could not load." if self.tag_store_error
+                          else "No tag records yet.", font=FONT, fill=t.muted)
+                draw.text((8, 75), "Inspect it in Files." if self.tag_store_error
+                          else "Run a tag read workflow.", font=FONT, fill=t.muted)
+            self._footer(draw, "Save blocked; inspect Files" if self.tag_store_error else
+                         "500-record limit  S save  Enter details" if self.tag_notebook.overflowed else
+                         "S save  Left/Right page  Enter details")
+        elif self.screen == "tag_detail":
+            records = self._tag_records()
+            record = records[self.tag_index] if self.tag_index < len(records) else None
+            self._title(draw, record.protocol if record else "Tag")
+            if record is not None:
+                evidence = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", record.raw_output)
+                evidence = "".join(char for char in evidence[-500:]
+                                   if char in "\n\t" or ord(char) >= 32)
+                details = (f"ID: {record.identifier}\nSeen: {record.count}\n"
+                           f"Source: {record.source_command}\nEvidence: {evidence}\n"
+                           f"Raw: {record.raw or 'not reported'}\nLast: {record.last_seen}\n\n")
+                if record.protocol == "ISO14443A":
+                    details += ("HF UID history only. Readback compares the UID from a fresh "
+                                "ISO14443-A read; it does not verify card memory.")
+                else:
+                    details += ("Clone and emulate require the exact supported tag data. "
+                                "Readback compares the ID reported by a new LF search.")
+                self._text_lines(draw, _wrap(draw, details, 300), top=48, visible=8)
+            self._footer(draw, "V readback  X export  S save" if record is not None
+                         and record.protocol == "ISO14443A" else
+                         "C clone  E emulate  V readback  X export")
+        elif self.screen == "saved_cards":
+            self._title(draw, "Saved cards")
+            self._list(draw, ["Observed IDs", "RRG saved files"], self.row_index,
+                       top=47, row_height=20, visible=5)
+            self._footer(draw, "Enter browse  Esc back")
+        elif self.screen == "saved_files":
+            self._title(draw, "RRG saved files")
+            files = self._saved_files()
+            if files:
+                self._list(draw, [path.name for path in files], self.row_index,
+                           top=47, row_height=20, visible=5, page_aligned=True)
+            else:
+                draw.text((8, 55), "No saved files in default paths.", font=FONT, fill=t.muted)
+                draw.text((8, 75), "Check RRG dump path or PM0/dumps.", font=SMALL, fill=t.muted)
+            self._footer(draw, "Left/Right page  Enter inspect")
+        elif self.screen == "saved_file_detail":
+            path = self.saved_file_path
+            self._title(draw, path.name if path else "Saved file")
+            if path is not None:
+                try:
+                    size = path.stat().st_size
+                    details = (f"Name: {path.name}\nBytes: {size}\nSource: {path}\n\n"
+                               "X copies this file byte for byte to PM0/exports with a SHA-256 sidecar. "
+                               "No card type or conversion is inferred from the filename.")
+                except OSError as exc:
+                    details = f"File unavailable: {exc}"
+                self._text_lines(draw, _wrap(draw, details, 300), top=48, visible=8)
+            self._footer(draw, "I Classic  B iCLASS  X export")
+        elif self.screen == "classic_sectors":
+            dump = self.classic_dump
+            if dump is not None:
+                self._title(draw, f"Classic {dump.candidate_layout} candidate")
+                labels = [f"Sector {sector.number:02d} · blocks {sector.first_block}-{sector.trailer.number}"
+                          for sector in dump.sectors]
+                self._list(draw, labels, self.classic_sector_index, top=47,
+                           row_height=20, visible=5, page_aligned=True)
+                self._footer(draw, "Left/Right page  Enter blocks")
+        elif self.screen == "classic_block":
+            dump = self.classic_dump
+            if dump is not None:
+                sector = dump.sectors[self.classic_sector_index]
+                block = sector.blocks[self.classic_block_index]
+                self._title(draw, f"Sector {sector.number:02d} · block {block.number}")
+                half = block.data[:8].hex(" ").upper(), block.data[8:].hex(" ").upper()
+                lines = [f"{dump.candidate_layout} candidate · offset {block.offset}",
+                         "Trailer bytes" if block.is_trailer else "Data bytes",
+                         half[0], half[1],
+                         "ASCII hidden for trailer" if block.is_trailer else
+                         "ASCII: " + (block.ascii_preview or ""),
+                         "Layout from file length only"]
+                self._text_lines(draw, lines, top=48, visible=8)
+                self._footer(draw, "Up/Down block  Left/Right sector")
+        elif self.screen == "iclass_blocks":
+            dump = self.iclass_dump
+            if dump is not None:
+                self._title(draw, "iCLASS raw candidate")
+                labels = [f"Block {block.number:03d} · offset {block.offset}"
+                          for block in dump.blocks]
+                self._list(draw, labels, self.iclass_block_index, top=47,
+                           row_height=20, visible=5, page_aligned=True)
+                self._footer(draw, "Left/Right page  Enter bytes")
+        elif self.screen == "iclass_block":
+            dump = self.iclass_dump
+            if dump is not None:
+                block = dump.blocks[self.iclass_block_index]
+                self._title(draw, f"iCLASS raw · block {block.number:03d}")
+                lines = [f"Candidate · offset {block.offset}",
+                         f"{dump.byte_length} bytes · {dump.block_count} blocks",
+                         block.hex_bytes,
+                         "No credential interpretation",
+                         "File length does not prove a read"]
+                self._text_lines(draw, lines, top=48, visible=8)
+                self._footer(draw, "Up/Down block  Left/Right page")
         elif self.screen == "quick":
             self._title(draw, "Quick actions")
             self._list(draw, [label for label, _ in QUICK], self.row_index, top=47, row_height=20, visible=5)
@@ -1561,7 +2853,7 @@ class App:
             self._list(draw, [item.label for item in self.verify_connections], self.row_index,
                        top=47, row_height=20, visible=5)
             self._footer(draw, "Confirm same device  Enter probe")
-        elif self.screen in {"flash_confirm", "flash_progress", "flash_verify_pending", "flash_same_device_confirm", "flash_start_same_device_confirm", "flash_wireless_prior_confirm", "offline_activate_confirm", "output"}:
+        elif self.screen in {"bluetooth_retry", "flash_confirm", "flash_progress", "flash_verify_pending", "flash_same_device_confirm", "flash_start_same_device_confirm", "flash_wireless_prior_confirm", "offline_activate_confirm", "workflow_confirm", "tag_verify_confirm", "bwm_wifi_confirm", "bwm_wifi_result", "output"}:
             self._title(draw, self.output_title)
             self._text_lines(draw, self.output_lines, top=48, visible=8)
             footer = "Up/Down review  Enter next/flash" if self.screen == "flash_confirm" else (
@@ -1572,8 +2864,15 @@ class App:
                  "Enter reconnect  Ctrl+C cancel") if self.screen == "flash_progress" else
                 "Enter check  Esc back" if self.screen == "flash_verify_pending" else
                 "Enter confirm same device  Esc cancel" if self.screen in {"flash_same_device_confirm", "flash_start_same_device_confirm"} else
+                "Enter connect  Esc cancel" if self.screen == "bwm_wifi_confirm" else
+                "A save endpoint  Esc back" if self.screen == "bwm_wifi_result" else
+                "Enter run  Esc cancel" if self.screen == "workflow_confirm" else
+                "Enter readback  Esc cancel" if self.screen == "tag_verify_confirm" else
                 "Enter yes  Esc cancel" if self.screen == "flash_wireless_prior_confirm" else
                 "Enter select  Esc cancel" if self.screen == "offline_activate_confirm" else
+                "Enter pairing code  Esc back" if self.screen == "bluetooth_retry" else
+                "Esc cancel setup  Up/Down scroll" if self.screen == "output" and self.busy and self.bluetooth_setup_running else
+                "Please wait  Up/Down scroll" if self.screen == "output" and self.busy else
                 "Up/Down scroll  Esc back")
             self._footer(draw, footer)
         elif self.screen == "updates":
@@ -1593,8 +2892,8 @@ class App:
             if bundles:
                 labels = [("No SHA  " if not self._bundle_has_sidecar(path) else "")
                           + path.name[11:23] + " · " + path.parent.name for path in bundles]
-                self._list(draw, labels, self.row_index, top=47, row_height=20, visible=5)
-                self._footer(draw, "R refresh  Enter stage  Esc back")
+                self._list(draw, labels, self.row_index, top=47, row_height=20, visible=5, page_aligned=True)
+                self._footer(draw, "Left/Right page  R refresh  ? help")
             else:
                 draw.text((8, 49), "Copy bundle + .sha256 to:", font=SMALL, fill=t.muted)
                 draw.text((8, 66), "~/Documents/PM0/updates", font=SMALL, fill=t.text)
@@ -1619,23 +2918,30 @@ class App:
         elif self.screen == "files":
             self._title(draw, "Files · " + self.file_dir.name)
             self._list(draw, [item.name + ("/" if item.is_dir() else "") for item in self._files()] or ["No files"],
-                       self.row_index, top=47, row_height=20, visible=5)
-            self._footer(draw, "L upstream logs  W PM0 files  Esc back")
+                       self.row_index, top=47, row_height=20, visible=5, page_aligned=True)
+            self._footer(draw, "Left/Right page  L logs  W files  ?")
         elif self.screen == "themes":
             self._title(draw, "Color themes")
             self._list(draw, [item.name + ("  [ON]" if item.key == self.theme.key else "") for item in THEMES],
-                       self.row_index, top=47, row_height=20, visible=5)
-            self._footer(draw, "Enter apply  Esc back")
+                       self.row_index, top=47, row_height=20, visible=5, page_aligned=True)
+            self._footer(draw, "Enter apply  Left/Right page  ? help")
         elif self.screen.startswith("entry_"):
             title = {"search": "Search commands", "endpoint": "Add endpoint", "pin": "BlueShark PIN",
-                     "bwm_passkey": "BWM BLE passkey", "command": "Exact command"}.get(self.entry_kind, "Input")
+                     "bwm_passkey": "BWM BLE passkey", "bluetooth_code": "Bluetooth pairing code", "command": "Exact command",
+                     "workflow_command": "Workflow command", "apdu": "APDU hex",
+                     "bwm_wifi_ssid": "BWM Wi-Fi network", "bwm_wifi_password": "BWM Wi-Fi password"}.get(self.entry_kind, "Input")
             self._title(draw, title)
             hint = {"endpoint": "bt:MAC · ble:MAC · tcp:IP:PORT", "pin": "Default PIN: 1234",
-                    "bwm_passkey": "Six digits; factory key: 123456",
-                    "command": "Edit arguments, then Enter"}.get(self.entry_kind, "")
+                    "bwm_passkey": "Six digits; factory key: 123456", "bluetooth_code": "Enter the module PIN or passkey",
+                    "command": "Edit arguments, then Enter",
+                    "workflow_command": "Fill required value, then Enter",
+                    "apdu": "Hex bytes only · selects card · RF off after",
+                    "bwm_wifi_ssid": "Enter the exact network name (32 bytes max)",
+                    "bwm_wifi_password": "Masked · 8–63 ASCII · blank for open Wi-Fi"}.get(self.entry_kind, "")
             draw.text((8, 50), _fit(draw, hint, 303, SMALL), font=SMALL, fill=t.muted)
             draw.rounded_rectangle((5, 68, 315, 135), radius=4, fill=t.panel)
-            lines = _wrap(draw, self.entry + "▌", 295, FONT)
+            visible_entry = "*" * len(self.entry) if self.entry_kind in {"bwm_wifi_password", "bluetooth_code"} else self.entry
+            lines = _wrap(draw, visible_entry + "▌", 295, FONT)
             for index, line in enumerate(lines[-3:]):
                 draw.text((11, 75 + 17 * index), line, font=FONT, fill=t.text)
             self._footer(draw, "Enter confirm  Esc cancel")
@@ -1696,7 +3002,7 @@ class App:
         else:
             draw.text((13, 113), "Waiting for upstream key output", font=FONT, fill=t.muted)
             draw.text((13, 131), "Esc shows every raw line", font=SMALL, fill=t.muted)
-        self._footer(draw, "Esc raw console  Up/Dn key  Left/Right page")
+        self._footer(draw, "S save  Esc raw  Up/Dn key  Left/Right page")
 
     def _title(self, draw, title: str) -> None:
         draw.text((8, 29), _fit(draw, title, 304, TITLE), font=TITLE, fill=self.theme.text)
@@ -1718,6 +3024,12 @@ class App:
                 draw.rounded_rectangle((5, y - 1, 315, y + row_height - 2), radius=3, fill=self.theme.selected)
             draw.text((10, y + 2), _fit(draw, str(items[index]), 296, FONT), font=FONT,
                       fill=self.theme.text if index == selected else self.theme.muted)
+        if len(items) > visible:
+            height = visible * row_height - 2
+            thumb = max(4, round(height * visible / len(items)))
+            offset = round((height - thumb) * min(start, len(items) - visible) / (len(items) - visible))
+            draw.rectangle((317, top, 319, top + height), fill=self.theme.panel)
+            draw.rectangle((317, top + offset, 319, top + offset + thumb), fill=self.theme.muted)
 
     def _text_lines(self, draw, lines, *, top: int, visible: int) -> None:
         self.scroll = min(self.scroll, max(0, len(lines) - visible))
