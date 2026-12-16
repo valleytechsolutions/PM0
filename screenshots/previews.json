@@ -1,0 +1,80 @@
+{
+  "schema": 1,
+  "pm0_version": "0.1.25",
+  "size": [
+    320,
+    170
+  ],
+  "method": "Actual PM0 renderer; isolated sample state; no device sessions",
+  "images": {
+    "home.png": {
+      "description": "Default home menu; offline, no selected device",
+      "sha256": "5d75d3aa9bbad31803ed90781a40870d49242aa7f450fe534d883e8b05b37617"
+    },
+    "home-tools.png": {
+      "description": "Last home page with System check and Help & controls",
+      "sha256": "e3953f353a6706bb2b67a300fa0d0200f536feec975c4f20e90b679a5c45bdf5"
+    },
+    "controls.png": {
+      "description": "Built-in controls reference",
+      "sha256": "b83a24838b3fa0041f1cd5b477788662d4a5d23769e8ca82941ac7c7534fd162"
+    },
+    "connections.png": {
+      "description": "Connection actions with no discovered or remembered devices",
+      "sha256": "b246d815544a3c8a03c6d2b83dbf3cfc24751811ba634924f587e8fced96556c"
+    },
+    "updates.png": {
+      "description": "Illustrative client selection; no local bundle status read or online check performed",
+      "sha256": "b376220266a0cd4152053c81498a2cda3862d73e517fc899816f5b629df9f4c6"
+    },
+    "local-bundles.png": {
+      "description": "Empty offline import folder; no bundle staged",
+      "sha256": "5020abfe0ef97bccfca9e0e4b737222c252314df0f3ba2893566e040f9e75990"
+    },
+    "files.png": {
+      "description": "Isolated workspace with one harmless example text file",
+      "sha256": "af124c29befc6227efaf1cb1aa918c90cfd2f457804ddf71d3a1897431c69618"
+    },
+    "console.png": {
+      "description": "Illustrative terminal text; no command was executed",
+      "sha256": "22fb80df6e6783252f9c4327cfa7fd79912cbd57618273f8018d54d055a1dc6a"
+    },
+    "system-check.png": {
+      "description": "Illustrative diagnostic display; not a machine health report",
+      "sha256": "e0cd6b545df906330f0e7605e90b3d7d2741662f02a4773c5981fc4ea0805532"
+    },
+    "commands.png": {
+      "description": "Hardware-command search from the supplied saved upstream catalog",
+      "sha256": "194dc77a9d1470074d3a69bac741d4d5f905efe16a4427299815601dfc9412d0"
+    },
+    "command-help.png": {
+      "description": "Actual saved hw version help; command not executed",
+      "sha256": "65ae455bcbab7c06964351299f668a9d980db9610831a6ea5725300c7fb96b6b"
+    },
+    "themes.png": {
+      "description": "All five available themes",
+      "sha256": "88a5e186cae04d929a55b6e09a7cab7e040733b37de0dc1dd13f948218a81e38"
+    },
+    "theme-terminal-green.png": {
+      "description": "Terminal Green home preview",
+      "sha256": "5d75d3aa9bbad31803ed90781a40870d49242aa7f450fe534d883e8b05b37617"
+    },
+    "theme-amber.png": {
+      "description": "Amber CRT home preview",
+      "sha256": "4aa12bf7aac72c1f2e9c67600ca5484607a0254d6b3e0f9165077fa960bce7de"
+    },
+    "theme-cyan.png": {
+      "description": "Cyan Slate home preview",
+      "sha256": "136f760dcf2f11a558d56fbc06919104f0f6e800803d0721086cc2c2a6cd90c3"
+    },
+    "theme-violet.png": {
+      "description": "Violet Night home preview",
+      "sha256": "ddab7044701b86963db955b15f5af0c7f03ee16d8ff0cc76b8b91602d6cec4ef"
+    },
+    "theme-daylight.png": {
+      "description": "Daylight home preview",
+      "sha256": "2942fb6daa45d47de57b9078d5b703b9bec24c1a0d4dd8cff04baf4d5e57c2b5"
+    }
+  },
+  "catalog_sha256": "dcdbfc4b17cbc6ff979d98a5f414986ec76ca7d606922fb3b79412ba4ba9f66b"
+}

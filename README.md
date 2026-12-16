@@ -1,10 +1,24 @@
 # PM-Zero (PM0)
 
+<img src="packaging/icon.png" width="128" alt="PM0 black and gold crown">
+
 PM0 puts the [RfidResearchGroup Proxmark3 client](https://github.com/RfidResearchGroup/proxmark3) on the Cardputer Zero's screen and keyboard. It provides an offline command catalog, a persistent console, USB and wireless connection setup, local file viewers, upstream bundle management, and guided firmware updates. Commands keep their upstream names and arguments.
 
 **PM0 is a public source preview.** An RDV4.01 has passed a guarded USB OS-only migration on stock Cardputer Zero OS. This does not establish complete device, transport, script, or command compatibility. The latest smartcard image failed its post-update check and was rolled back to the previously responding v4.42 image. BlueShark pairing remains unresolved on the test unit. Proxmark 5/BWM, generic PM3, bootrom writes, and the complete on-screen flash flow still need physical acceptance. See [current status](docs/wiki/Status-and-limitations.md) and the [acceptance record](docs/ACCEPTANCE.md).
 
-![PM0 home screen](screenshots/home.png)
+## See the interface
+
+Native **320 × 170**, lossless previews rendered by PM0 with isolated example state. These images document the interface; physical acceptance is recorded separately. Open the [complete illustrated tour](docs/wiki/Visual-tour.md) for captions, all five themes, controls, and task instructions.
+
+| Home | Command search |
+| --- | --- |
+| ![Offline Home menu in Terminal Green](screenshots/home.png) | ![Hardware-command catalog search from the reviewed bundle](screenshots/commands.png) |
+| **Connections** | **Client updates** |
+| ![Connection actions with no private devices listed](screenshots/connections.png) | ![Master channel and client staging, activation and rollback controls](screenshots/updates.png) |
+| **On-device help** | **Daylight theme** |
+| ![Built-in Help and controls reference](screenshots/controls.png) | ![Daylight home with dark text on a light background](screenshots/theme-daylight.png) |
+
+[All 17 screen previews and their provenance](screenshots/README.md) · [Scalable crown](packaging/icon.svg) · [4096-pixel crown PNG](packaging/icon-4096.png)
 
 ## Start here
 
@@ -14,7 +28,7 @@ PM0 puts the [RfidResearchGroup Proxmark3 client](https://github.com/RfidResearc
 4. Use [Commands and catalog](docs/wiki/Commands-and-catalog.md) to understand exact command coverage and its limits.
 5. Follow [Offline use and updates](docs/wiki/Offline-use-and-updates.md) and [Firmware and recovery](docs/wiki/Firmware-and-recovery.md) before changing the selected client or device firmware.
 
-The [documentation home](docs/wiki/Home.md) also covers troubleshooting, development, and credits. The same pages are maintained for the [GitHub wiki](https://github.com/valleytechsolutions/PM0/wiki).
+The [documentation home](docs/wiki/Home.md) also covers [every Home menu feature](docs/wiki/Feature-reference.md), [files, settings and backups](docs/wiki/Files-and-privacy.md), [maintenance and support](docs/wiki/Maintenance-and-support.md), [architecture](docs/wiki/Architecture.md), troubleshooting, development, and credits. The same pages are maintained for the [GitHub wiki](https://github.com/valleytechsolutions/PM0/wiki).
 
 ## What is included
 

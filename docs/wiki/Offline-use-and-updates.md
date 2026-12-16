@@ -16,6 +16,8 @@ A source ZIP, a UI-only package, or a catalog alone cannot replace the compiled 
 
 ## Update layers
 
+![Client update menu with staging and rollback actions](../../screenshots/updates.png)
+
 | Layer | How it changes |
 | --- | --- |
 | PM0 interface and documentation | Install a new PM0 Debian package. |
@@ -24,6 +26,20 @@ A source ZIP, a UI-only package, or a catalog alone cannot replace the compiled 
 | RDV4 smartcard or PM5 BWM module | Separate module-specific update and verification. |
 
 Selecting or rolling back a client does not restore firmware on the Proxmark.
+
+```mermaid
+flowchart TD
+    Source[Resolve upstream revision online] --> Archive[Obtain matching trusted bundle]
+    Transfer[Transfer archive and checksum from another computer] --> Archive
+    Archive --> Verify[Verify and stage locally]
+    Verify --> Select[Activate selected client bundle]
+    Select --> Use[Use client, catalog and local resources]
+    Select --> Previous[Select previous client if needed]
+    Select --> Review[Separate device firmware review]
+    Review --> Write[Explicit device-specific flash and verification]
+```
+
+Once the required package, dependencies, bundle and local files are present, the local stages do not need Internet access. Diagram arrows describe separate steps, not an automatic firmware-write sequence.
 
 ## Online upstream channels
 
@@ -41,6 +57,8 @@ pm0-update --check --channel master
 An upstream check requires network access. It only resolves the selected source reference.
 
 ## Import a bundle offline
+
+![Empty bundle picker showing where archives and sidecars belong](../../screenshots/local-bundles.png)
 
 1. Copy `pm0-bundle-<40-character-upstream-sha>-arm64.tar.gz` and the adjacent file with the same name plus `.sha256` to `~/Documents/PM0/updates/` or `~/Downloads/`.
 2. Open **Updates → Import local bundle**.

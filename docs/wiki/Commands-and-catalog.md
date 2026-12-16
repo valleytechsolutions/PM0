@@ -25,6 +25,12 @@ This compares inventory, help content, and selected file hashes. It does not exe
 
 ## Browsing and running
 
+| Search by command family | Read the selected command's help |
+| --- | --- |
+| ![Catalog filtered by hw](../../screenshots/commands.png) | ![Saved hw version help](../../screenshots/command-help.png) |
+
+These previews read the reviewed bundle's saved catalog without executing a command. A filtered result count is different from the complete inventory above.
+
 1. Open **All commands**.
 2. Press **S** to search a command path, summary, or help text.
 3. Use Up/Down for an entry and Left/Right for a five-entry page.

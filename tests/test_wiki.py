@@ -1,6 +1,8 @@
 """Publication links stay usable in both the source docs and GitHub Wiki."""
 
 from pathlib import Path
+import hashlib
+import json
 import tempfile
 import unittest
 
@@ -88,6 +90,44 @@ class WikiTests(unittest.TestCase):
             pages = prepare(source, Path(temporary) / "out")
             self.assertIn("Home.md", pages)
             self.assertIn("Credits.md", pages)
+
+    def test_image_links_become_raw_repository_urls(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "repo/docs/wiki"
+            source.mkdir(parents=True)
+            images = root / "repo/screenshots"
+            images.mkdir()
+            (images / "example image.png").write_bytes(b"image fixture")
+            (source / "Home.md").write_text("![Screen](../../screenshots/example%20image.png)", encoding="utf-8")
+            prepare(source, root / "out")
+            self.assertEqual((root / "out/Home.md").read_text(),
+                "![Screen](https://raw.githubusercontent.com/valleytechsolutions/PM0/feature/field-workflows/screenshots/example%20image.png)")
+            (images / "example image.png").unlink()
+            with self.assertRaisesRegex(ValueError, "missing or unsupported"):
+                prepare(source, root / "out")
+
+    def test_literal_code_examples_are_not_published_as_links(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            body = "`[Literal](Missing.md)`\n```md\n![Example](missing.png)\n```\n[Home](Home.md)\n"
+            (source / "Home.md").write_text(body, encoding="utf-8")
+            prepare(source, root / "out")
+            self.assertEqual((root / "out/Home.md").read_text(), body.replace("[Home](Home.md)", "[Home](Home)"))
+
+    def test_published_preview_inventory_matches_actual_images(self):
+        from PIL import Image
+        directory = Path(__file__).resolve().parents[1] / "screenshots"
+        metadata = json.loads((directory / "previews.json").read_text())
+        self.assertEqual(set(metadata["images"]), {path.name for path in directory.glob("*.png")})
+        for name, record in metadata["images"].items():
+            path = directory / name
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), record["sha256"])
+            with Image.open(path) as screenshot:
+                self.assertEqual(list(screenshot.size), metadata["size"])
+            self.assertTrue(record["description"])
 
 
 if __name__ == "__main__":

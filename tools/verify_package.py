@@ -185,6 +185,8 @@ def _verify_offline_documentation(extracted: Path) -> dict[str, str]:
                      _documentation_inventory(ROOT / "docs", source=True).items()})
     expected.update({"screenshots/" + name: digest for name, digest in
                      _documentation_inventory(ROOT / "screenshots").items()})
+    expected.update({"packaging/" + name: _digest(ROOT / "packaging" / name)
+                     for name in ("icon.svg", "icon.png", "icon-4096.png")})
     expected.update({"vendor/pyamiibo-0.2/" + name: _digest(ROOT / "vendor/pyamiibo-0.2" / name)
                      for name in DOCUMENTATION_NOTICES})
     installed = extracted / "usr/share/doc/pm0"

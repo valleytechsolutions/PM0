@@ -47,11 +47,33 @@ Debian runtime dependencies are declared by the package builder; linked-library 
 
 ## Documentation and attribution
 
+The [architecture reference](Architecture.md) maps component ownership and process lifetimes. The [maintenance guide](Maintenance-and-support.md) provides the support/reporting checklist.
+
 Update the user-facing guide with every changed control, dependency, transport restriction, or verification claim. Use relative `.md` links in `docs/wiki/` so the same files work in the source checkout and offline package. Wiki publication transforms those links without changing their meaning.
 
 Credit an adaptation where it originates, retain required source headers/licenses, and update [CREDITS](../CREDITS.md) and [NOTICE](../../NOTICE.md). Record exact upstream commits and archive hashes when importing code. Do not label interface inspiration as copied source or describe indexed commands as runtime acceptance.
 
 The [RaspyJack comparison](../RASPYJACK.md) covers the interface mapping. Its separate hardware drivers are not bundled PM0 transports.
+
+## Images and wiki publication
+
+1. Regenerate screen previews on Linux with the target fonts and a reviewed saved catalog:
+
+   ```sh
+   python3 tools/render_preview.py --catalog /path/to/bundle/pm0-catalog.json --out screenshots
+   ```
+
+2. Inspect all PNGs at native size. Keep sample content labelled, omit private data, and update the [visual tour](Visual-tour.md). The [image inventory](../../screenshots/README.md) explains the metadata and logo sources.
+3. Run the documentation preparation checks. The output must be a separate directory, such as a local clone of the project's wiki:
+
+   ```sh
+   python3 tools/prepare_wiki.py --out /path/to/PM0.wiki
+   ```
+
+4. Review the output diff. Local page links become wiki page names, supporting documents link to the source branch, and image links point to repository image assets. Inline and fenced code examples remain literal. Publish source images before the wiki pages that embed them.
+5. Verify the live wiki's images, captions, and navigation after pushing the reviewed pages. Preserve human authorship and keep private build/acceptance records outside both public repositories.
+
+Documentation updates do not alter an already installed package. The next package build copies the updated guide and screenshots, and the package verifier checks their exact inventory and hashes. A documentation-only commit can retain the current application version while having a different source commit.
 
 ## Publication gates
 

@@ -2,6 +2,10 @@
 
 PM0 starts offline. A USB device appearing in Linux, a Bluetooth name, or a saved address is a candidate; it is not proof of the hardware model or a working link.
 
+![Connections menu with an empty device list and the available connection actions](../../screenshots/connections.png)
+
+The preview contains no actual device addresses. Discovered and saved candidates appear above these actions during normal use.
+
 ## USB
 
 1. Power the Cardputer through USB-C2 for the initial check, set its USB switch to **Host**, and attach one Proxmark.

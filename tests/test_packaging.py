@@ -58,6 +58,7 @@ class PackagingTests(unittest.TestCase):
                     self.assertIn(f"python3 -m pm0.{module}", (stage / f"usr/bin/{command}").read_text())
                 self.assertTrue((stage / "usr/share/doc/pm0/README.md").is_file())
                 self.assertTrue((stage / "usr/share/doc/pm0/guide/ACCEPTANCE.md").is_file())
+                self.assertTrue((stage / "usr/share/doc/pm0/packaging/icon-4096.png").is_file())
                 self.assertTrue((stage / "usr/lib/udev/rules.d/pm0.rules").is_file())
                 control = (stage / "DEBIAN/control").read_text(encoding="utf-8")
                 self.assertIn("Depends: python3 (>= 3.11), python3-pil, bluez", control)

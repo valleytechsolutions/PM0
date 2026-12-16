@@ -152,6 +152,10 @@ def build(out: Path, bundle: Path | None = None, *, compression: str = "xz") -> 
         shutil.copytree(ROOT / "docs", doc / "guide", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         (doc / "docs").symlink_to("guide", target_is_directory=True)
         shutil.copytree(ROOT / "screenshots", doc / "screenshots")
+        branding = doc / "packaging"
+        branding.mkdir()
+        for asset in ("icon.svg", "icon.png", "icon-4096.png"):
+            shutil.copy2(ROOT / "packaging" / asset, branding / asset)
         vendor_notices = doc / "vendor/pyamiibo-0.2"
         vendor_notices.mkdir(parents=True)
         for notice in ("LICENSE.txt", "PM0-PROVENANCE.md"):

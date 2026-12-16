@@ -12,7 +12,31 @@ from urllib.parse import unquote
 from urllib.parse import quote
 
 
-LINK = re.compile(r"(?<!!)\[([^\]\n]+)\]\(([^\s)]+)\)")
+LINK = re.compile(r"(!?)\[([^\]\n]+)\]\(([^\s)]+)\)")
+INLINE_CODE = re.compile(r"(`+).*?\1")
+
+
+def rewrite_prose(body: str, replacement) -> str:
+    """Leave fenced and inline code examples intact when publishing Markdown."""
+    result = []
+    fence = None
+    for line in body.splitlines(keepends=True):
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line.rstrip("\r\n"))
+        if fence:
+            result.append(line)
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
+                fence = None
+        elif marker:
+            fence = marker[1]
+            result.append(line)
+        else:
+            start = 0
+            for code in INLINE_CODE.finditer(line):
+                result.append(LINK.sub(replacement, line[start:code.start()]))
+                result.append(code.group())
+                start = code.end()
+            result.append(LINK.sub(replacement, line[start:]))
+    return "".join(result)
 
 
 def prepare(source: Path, destination: Path, *, repository_root: Path | None = None,
@@ -29,19 +53,22 @@ def prepare(source: Path, destination: Path, *, repository_root: Path | None = N
     rendered = {}
     for name, body in pages.items():
         def replace(match: re.Match) -> str:
-            label, target = match.groups()
+            image, label, target = match.groups()
             if ":" in target or target.startswith(("#", "/")):
                 return match.group(0)
             filename, separator, fragment = target.partition("#")
             filename = unquote(filename)
-            if filename not in pages:
+            if image or filename not in pages:
                 repo = Path(repository_root).resolve() if repository_root else source.parents[1]
                 resolved = (source / filename).resolve()
                 if repo not in resolved.parents or not resolved.is_file() or "\\" in filename:
                     raise ValueError(f"{name}: missing or unsupported local link {target}")
-                return f"[{label}]({source_url}{quote(resolved.relative_to(repo).as_posix())}{separator}{fragment})"
+                url = source_url
+                if image:
+                    url = url.replace("https://github.com/", "https://raw.githubusercontent.com/").replace("/blob/", "/", 1)
+                return f"{image}[{label}]({url}{quote(resolved.relative_to(repo).as_posix())}{separator}{fragment})"
             return f"[{label}]({quote(filename.removesuffix('.md'))}{separator}{fragment})"
-        rendered[name] = LINK.sub(replace, body)
+        rendered[name] = rewrite_prose(body, replace)
     # Validate everything before creating or replacing any publication file.
     for name in rendered:
         target = destination / name

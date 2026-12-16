@@ -37,6 +37,9 @@ class PackageProvenanceTests(unittest.TestCase):
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         (doc / "docs").symlink_to("guide", target_is_directory=True)
         shutil.copytree(verify_package.ROOT / "screenshots", doc / "screenshots")
+        (doc / "packaging").mkdir()
+        for asset in ("icon.svg", "icon.png", "icon-4096.png"):
+            shutil.copy2(verify_package.ROOT / "packaging" / asset, doc / "packaging" / asset)
         vendor_notices = doc / "vendor/pyamiibo-0.2"
         vendor_notices.mkdir(parents=True)
         for name in ("LICENSE.txt", "PM0-PROVENANCE.md"):
@@ -93,7 +96,7 @@ class PackageProvenanceTests(unittest.TestCase):
         self.assertEqual(hashes["README.md"], verify_package._digest(verify_package.ROOT / "README.md"))
         guide = next(name for name in hashes if name.startswith("guide/"))
         screenshot = next(name for name in hashes if name.startswith("screenshots/"))
-        for relative in ("README.md", "NOTICE.md", "copyright", "LICENSE", guide, screenshot,
+        for relative in ("README.md", "NOTICE.md", "copyright", "LICENSE", guide, screenshot, "packaging/icon.svg",
                          "vendor/pyamiibo-0.2/LICENSE.txt", "vendor/pyamiibo-0.2/PM0-PROVENANCE.md"):
             path = doc / relative
             original = path.read_bytes()

@@ -33,6 +33,8 @@ An “unsupported file” or “no such file” error usually means the file is 
 
 ## First launch without a device
 
+![Offline Home menu showing the main entry points](../../screenshots/home.png)
+
 1. Open **PM-Zero** from APPLaunch. It starts offline and does not select a USB candidate automatically.
 2. Open **All commands**. Search and help should work from the local catalog.
 3. Open **Console** and enter `help`. Scroll with Fn+Up/Down. This is a Proxmark prompt, distinct from the Linux shell.
@@ -40,6 +42,8 @@ An “unsupported file” or “no such file” error usually means the file is 
 5. Open **System check** to inspect local app/client state. It does not connect to a Proxmark.
 
 Commands such as `hw version` belong in PM0's **Console**. Typing them at a Linux prompt produces errors such as `hw: command not found`. Linux commands such as `ls`, `dpkg-query`, and `pm0-update` belong in the Linux shell.
+
+The [visual tour](Visual-tour.md) shows each main screen with its route and controls. For routine checks and backups after installation, use [Maintenance and support](Maintenance-and-support.md).
 
 ## Connect USB
 

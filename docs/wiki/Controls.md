@@ -4,6 +4,8 @@ PM0 uses the stock Cardputer Zero keyboard driver. Hold **Fn** with the keys tha
 
 ## Menus and help
 
+![Built-in help with navigation and paging instructions](../../screenshots/controls.png)
+
 | Key | Action |
 | --- | --- |
 | Up / Down | Move one item. |
@@ -52,5 +54,9 @@ During automatic Bluetooth setup, Esc requests cancellation after the current sc
 ## Color themes
 
 **Terminal Green** is the green-on-black default. **Amber CRT**, **Cyan Slate**, **Violet Night**, and **Daylight** provide four alternatives. The black and gold PM0 crown remains a separate project mark. The selected theme persists across launches.
+
+![Theme selector listing all five palettes](../../screenshots/themes.png)
+
+Compare every palette in the [visual tour](Visual-tour.md#five-color-themes).
 
 Firmware writing has its own guarded progress screen. Ordinary console interruption controls are not a promise that an image write can be cancelled safely; follow [Firmware and recovery](Firmware-and-recovery.md).
