@@ -103,6 +103,17 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "active PM0 bundle"):
                 bridge.start()
 
+    def test_ble_write_failure_invalidates_still_running_tcp_bridge(self):
+        bridge = BwmBridge(self.client, "01:23:45:67:89:AB")
+        bridge.port = 18888
+        bridge.process = FakeProcess(
+            "[bridge] TCP listening on ('127.0.0.1', 18888)\n"
+            "[bridge] BLE write error: org.bluez.Error.Failed\n")
+        bridge._read_output()
+        self.assertTrue(bridge.ready)
+        self.assertFalse(bridge.alive)
+        self.assertIn("BLE write error", bridge.output)
+
 
 if __name__ == "__main__":
     unittest.main()

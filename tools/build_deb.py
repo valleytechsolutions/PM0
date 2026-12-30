@@ -27,6 +27,7 @@ SCRIPT_RUNTIME_PACKAGES = (
     "python3-pycryptodome",
     "python3-requests",
 )
+MIN_BUNDLE_STAGE_BYTES = 512 * 1024 * 1024
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -35,6 +36,20 @@ def _write(path: Path, content: str, executable: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     path.chmod(0o755 if executable else 0o644)
+
+
+def _installed_size(stage: Path) -> int:
+    """Estimate the installed payload in KiB, excluding Debian control data.
+
+    Count links themselves rather than their targets so the current-bundle
+    and documentation aliases do not count their content twice.
+    """
+    size = 0
+    for path in stage.rglob("*"):
+        if path.relative_to(stage).parts[0] == "DEBIAN":
+            continue
+        size += 1 if path.is_symlink() or path.is_dir() else (path.stat().st_size + 1023) // 1024
+    return size
 
 
 def _runtime_dependencies(client: Path, helpers: Iterable[Path] = ()) -> str:
@@ -64,6 +79,29 @@ def _runtime_dependencies(client: Path, helpers: Iterable[Path] = ()) -> str:
     return fields[0]
 
 
+def _staging_parent(out: Path, bundle: Path | None) -> Path:
+    """Keep a bundled build off a small /tmp tmpfs when it cannot fit.
+
+    The Cardputer's /tmp can be much smaller than the extracted upstream tree.
+    Use the explicit output directory as a fallback, so the caller controls the
+    storage volume and cleanup can verify its exact parent.
+    """
+    temporary = Path(tempfile.gettempdir()).resolve()
+    if bundle is None:
+        return temporary
+    required = max(MIN_BUNDLE_STAGE_BYTES, Path(bundle).stat().st_size * 6)
+    if shutil.disk_usage(temporary).free >= required:
+        return temporary
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(out).free < required:
+        raise RuntimeError(
+            f"Need at least {required // (1024 * 1024)} MiB free for the embedded PM0 build "
+            f"in either {temporary} or {out}"
+        )
+    return out
+
+
 def build(out: Path, bundle: Path | None = None, *, compression: str = "xz") -> Path:
     if compression not in {"xz", "gzip"}:
         raise ValueError("Package compression must be xz or gzip")
@@ -71,7 +109,8 @@ def build(out: Path, bundle: Path | None = None, *, compression: str = "xz") -> 
     name, version = manifest["package_name"], manifest["version"]
     if not shutil.which("dpkg-deb"):
         raise RuntimeError("dpkg-deb is required; build on Linux")
-    stage = Path(tempfile.mkdtemp(prefix="pm0-deb-"))
+    staging_parent = _staging_parent(out, bundle)
+    stage = Path(tempfile.mkdtemp(prefix="pm0-deb-", dir=staging_parent))
     stage.chmod(0o755)
     try:
         app = stage / APPROOT / "apps" / name
@@ -81,11 +120,11 @@ def build(out: Path, bundle: Path | None = None, *, compression: str = "xz") -> 
             "#!/bin/sh\ncd /usr/share/APPLaunch/apps/pm0 || exit 1\nexec /usr/bin/python3 -m pm0 \"$@\"\n",
             True,
         )
-        _write(
-            stage / "usr/bin/pm0-update",
-            "#!/bin/sh\ncd /usr/share/APPLaunch/apps/pm0 || exit 1\nexec /usr/bin/python3 -m pm0.updater \"$@\"\n",
-            True,
-        )
+        for command, module in (("pm0-update", "updater"), ("pm0-doctor", "diagnostics"),
+                                ("pm0-catalog-audit", "catalog_audit")):
+            _write(stage / f"usr/bin/{command}",
+                   f"#!/bin/sh\ncd /usr/share/APPLaunch/apps/pm0 || exit 1\nexec /usr/bin/python3 -m pm0.{module} \"$@\"\n",
+                   True)
         _write(
             stage / APPROOT / "applications" / f"{name}.desktop",
             "[Desktop Entry]\nName=PM-Zero\nExec=/usr/share/APPLaunch/bin/pm0\nTerminal=false\n"
@@ -120,7 +159,21 @@ def build(out: Path, bundle: Path | None = None, *, compression: str = "xz") -> 
         doc = stage / "usr/share/doc" / name
         doc.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / "LICENSE", doc / "copyright")
+        shutil.copy2(ROOT / "LICENSE", doc / "LICENSE")
         shutil.copy2(ROOT / "NOTICE.md", doc / "NOTICE.md")
+        # Ship the same instructions offline instead of requiring the wiki.
+        shutil.copy2(ROOT / "README.md", doc / "README.md")
+        shutil.copytree(ROOT / "docs", doc / "guide", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        (doc / "docs").symlink_to("guide", target_is_directory=True)
+        shutil.copytree(ROOT / "screenshots", doc / "screenshots")
+        branding = doc / "packaging"
+        branding.mkdir()
+        for asset in ("icon.svg", "icon.png", "icon-4096.png"):
+            shutil.copy2(ROOT / "packaging" / asset, branding / asset)
+        vendor_notices = doc / "vendor/pyamiibo-0.2"
+        vendor_notices.mkdir(parents=True)
+        for notice in ("LICENSE.txt", "PM0-PROVENANCE.md"):
+            shutil.copy2(ROOT / "vendor/pyamiibo-0.2" / notice, vendor_notices / notice)
         control = stage / "DEBIAN" / "control"
         script_dependencies = ", ".join(SCRIPT_RUNTIME_PACKAGES) if bundle is not None else ""
         if script_dependencies:
@@ -128,6 +181,7 @@ def build(out: Path, bundle: Path | None = None, *, compression: str = "xz") -> 
         _write(
             control,
             f"Package: {name}\nVersion: {version}\nArchitecture: {architecture}\n"
+            f"Installed-Size: {_installed_size(stage)}\n"
             "Maintainer: Valleytech Custom Solutions <alarqawi@valleytechsolutions.tech>\n"
             f"Depends: python3 (>= 3.11), python3-pil, bluez{script_dependencies}{library_dependencies}\n"
             "Section: APPLaunch\nPriority: optional\n"
@@ -144,7 +198,9 @@ def build(out: Path, bundle: Path | None = None, *, compression: str = "xz") -> 
         (out / f"{deb.name}.sha256").write_text(f"{digest.hexdigest()}  {deb.name}\n", encoding="ascii")
         return deb
     finally:
-        if stage.exists() and stage.parent.resolve() == Path(tempfile.gettempdir()).resolve():
+        if (stage.is_dir() and not stage.is_symlink()
+                and stage.name.startswith("pm0-deb-")
+                and stage.resolve().parent == staging_parent.resolve()):
             shutil.rmtree(stage)
 
 

@@ -10,8 +10,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -23,14 +26,30 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from pm0 import __version__
-from pm0.updater import MANIFEST, SOURCE_REPO, load_manifest
+from pm0.updater import GENERATED_LUA_MODULES, MANIFEST, SOURCE_REPO, load_manifest
 
 
 _SHA1 = re.compile(r"[0-9a-f]{40}\Z")
+MIN_VERIFY_STAGE_BYTES = 512 * 1024 * 1024
+LAUNCHERS = {
+    "usr/share/APPLaunch/bin/pm0": "pm0",
+    "usr/bin/pm0-update": "pm0.updater",
+    "usr/bin/pm0-doctor": "pm0.diagnostics",
+    "usr/bin/pm0-catalog-audit": "pm0.catalog_audit",
+}
+DOCUMENTATION_ALIASES = {"docs": "guide"}
+DOCUMENTATION_NOTICES = ("LICENSE.txt", "PM0-PROVENANCE.md")
 
 
 class PackageVerificationError(RuntimeError):
     """A package or one of its claimed inputs differs from the reviewed build."""
+
+
+def _require_generated_lua(manifest: dict) -> None:
+    generated = manifest.get("generated_lua")
+    if not isinstance(generated, dict) or set(generated) != {
+            name for name, _, _ in GENERATED_LUA_MODULES}:
+        raise PackageVerificationError("Embedded bundle lacks generated upstream Lua modules")
 
 
 def _digest(path: Path) -> str:
@@ -108,9 +127,98 @@ def _verify_python_source(installed: Path) -> None:
             raise PackageVerificationError(f"Packaged PM0 source differs: {relative}")
 
 
+def _launcher_content(module: str) -> bytes:
+    return ("#!/bin/sh\ncd /usr/share/APPLaunch/apps/pm0 || exit 1\n"
+            f'exec /usr/bin/python3 -m {module} "$@"\n').encode("utf-8")
+
+
+def _verify_launchers(extracted: Path) -> dict[str, str]:
+    """Check the reviewed entry points, argument forwarding, and executable mode."""
+    hashes = {}
+    for relative, module in LAUNCHERS.items():
+        path = extracted / relative
+        chain = (path, *path.parents[:len(Path(relative).parts) - 1])
+        if any(item.is_symlink() for item in chain) or not path.is_file():
+            raise PackageVerificationError(f"Packaged launcher is missing or a symbolic link: {relative}")
+        if path.read_bytes() != _launcher_content(module):
+            raise PackageVerificationError(f"Packaged launcher differs from reviewed entry point: {relative}")
+        # The real verifier runs with dpkg-deb on Linux. Windows host fixtures
+        # cannot represent Unix executable bits with chmod.
+        if os.name == "posix" and stat.S_IMODE(path.stat().st_mode) != 0o755:
+            raise PackageVerificationError(f"Packaged launcher permissions differ from 0755: {relative}")
+        hashes[relative] = _digest(path)
+    return hashes
+
+
+def _documentation_inventory(root: Path, *, source: bool = False,
+                             aliases: dict[str, str] | None = None) -> dict[str, str]:
+    if root.is_symlink() or not root.is_dir():
+        raise PackageVerificationError("Offline documentation directory is missing or a symbolic link")
+    aliases = aliases or {}
+    for name, target in aliases.items():
+        alias = root / name
+        if not alias.is_symlink() or alias.readlink().as_posix() != target:
+            raise PackageVerificationError(f"Offline documentation alias differs: {name} -> {target}")
+    inventory = {}
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+        if source and any(part == "__pycache__" or part.endswith(".pyc") for part in relative.parts):
+            continue
+        if relative.as_posix() in aliases:
+            continue
+        if path.is_symlink():
+            raise PackageVerificationError(f"Offline documentation contains a symbolic link: {relative.as_posix()}")
+        if path.is_file():
+            inventory[relative.as_posix()] = _digest(path)
+        elif not path.is_dir():
+            raise PackageVerificationError(f"Offline documentation is not a regular file: {relative.as_posix()}")
+    return inventory
+
+
+def _verify_offline_documentation(extracted: Path) -> dict[str, str]:
+    """Require the exact shipped instructions and credits, including all guide files."""
+    expected = {"copyright": _digest(ROOT / "LICENSE"),
+                "LICENSE": _digest(ROOT / "LICENSE"),
+                "NOTICE.md": _digest(ROOT / "NOTICE.md"),
+                "README.md": _digest(ROOT / "README.md")}
+    expected.update({"guide/" + name: digest for name, digest in
+                     _documentation_inventory(ROOT / "docs", source=True).items()})
+    expected.update({"screenshots/" + name: digest for name, digest in
+                     _documentation_inventory(ROOT / "screenshots").items()})
+    expected.update({"packaging/" + name: _digest(ROOT / "packaging" / name)
+                     for name in ("icon.svg", "icon.png", "icon-4096.png")})
+    expected.update({"vendor/pyamiibo-0.2/" + name: _digest(ROOT / "vendor/pyamiibo-0.2" / name)
+                     for name in DOCUMENTATION_NOTICES})
+    installed = extracted / "usr/share/doc/pm0"
+    if any(path.is_symlink() for path in installed.parents[:3]):
+        raise PackageVerificationError("Offline documentation parent is a symbolic link")
+    actual = _documentation_inventory(installed, aliases=DOCUMENTATION_ALIASES)
+    if actual.keys() != expected.keys():
+        raise PackageVerificationError("Packaged offline documentation file inventory differs from checkout")
+    for relative in sorted(expected):
+        if actual[relative] != expected[relative]:
+            raise PackageVerificationError(f"Packaged offline documentation differs from source: {relative}")
+    return actual
+
+
+def _verification_parent(deb: Path) -> Path:
+    """Place extracted package data on disk when the default temp volume is small."""
+    temporary = Path(tempfile.gettempdir()).resolve()
+    required = max(MIN_VERIFY_STAGE_BYTES, deb.stat().st_size * 6)
+    if shutil.disk_usage(temporary).free >= required:
+        return temporary
+    package_directory = deb.parent.resolve()
+    if shutil.disk_usage(package_directory).free < required:
+        raise PackageVerificationError(
+            f"Need at least {required // (1024 * 1024)} MiB free to verify {deb.name} "
+            f"in either {temporary} or {package_directory}"
+        )
+    return package_directory
+
+
 def verify(bundle: Path, deb: Path, source_ref: Path, pm0_commit: str,
            *, runner=subprocess.run) -> dict[str, object]:
-    """Check the .deb, its embedded bundle, and its PM0 Python files."""
+    """Check the .deb, embedded bundle, Python files, launchers and offline guide."""
     bundle, deb, source_ref = Path(bundle), Path(deb), Path(source_ref)
     if not _SHA1.fullmatch(pm0_commit):
         raise PackageVerificationError("PM0 source commit must be a full lowercase Git SHA")
@@ -138,7 +246,8 @@ def verify(bundle: Path, deb: Path, source_ref: Path, pm0_commit: str,
     if not all(name in dependencies for name in ("python3 (>= 3.11)", "python3-pil", "bluez")):
         raise PackageVerificationError("Debian package is missing required runtime dependencies")
 
-    with tempfile.TemporaryDirectory(prefix="pm0-package-verify-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="pm0-package-verify-",
+                                     dir=_verification_parent(deb)) as temporary:
         extracted = Path(temporary)
         runner(["dpkg-deb", "--extract", str(deb), str(extracted)], check=True)
         app_root = extracted / "usr/share/APPLaunch/apps/pm0"
@@ -152,12 +261,15 @@ def verify(bundle: Path, deb: Path, source_ref: Path, pm0_commit: str,
         if embedded_manifest != manifest_bytes:
             raise PackageVerificationError("Embedded bundle manifest differs from archive")
         selected = load_manifest(installed_bundle, verify_files=True, expected_sha=upstream_sha)
+        _require_generated_lua(selected.manifest)
         source = selected.manifest["source"]
         if any(source.get(key) != ref.get(key) for key in ("channel", "ref", "sha")):
             raise PackageVerificationError("Embedded bundle source differs from source-ref.json")
         if source.get("repository") != SOURCE_REPO:
             raise PackageVerificationError("Embedded bundle repository differs from RRG")
         _verify_python_source(app_root / "pm0")
+        launcher_hashes = _verify_launchers(extracted)
+        documentation_hashes = _verify_offline_documentation(extracted)
         if not (extracted / "usr/share/APPLaunch/applications/pm0.desktop").is_file():
             raise PackageVerificationError("APPLaunch desktop entry is missing")
         icon = extracted / "usr/share/APPLaunch/share/images/pm0.png"
@@ -189,6 +301,9 @@ def verify(bundle: Path, deb: Path, source_ref: Path, pm0_commit: str,
         "package_sha256": package_hash,
         "package_size": deb.stat().st_size,
         "package_architecture": "arm64",
+        "launcher_sha256": launcher_hashes,
+        "documentation_sha256": documentation_hashes,
+        "documentation_symlinks": dict(DOCUMENTATION_ALIASES),
     }
 
 

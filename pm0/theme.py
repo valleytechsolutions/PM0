@@ -45,6 +45,8 @@ def load_theme(path: Path | None = None) -> Theme:
         key = data.get("theme") if isinstance(data, dict) else None
     except (OSError, ValueError):
         key = None
+    if not isinstance(key, str):
+        return BY_KEY[DEFAULT_THEME]
     return BY_KEY.get(key, BY_KEY[DEFAULT_THEME])
 
 

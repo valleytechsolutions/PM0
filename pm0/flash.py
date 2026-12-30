@@ -27,6 +27,9 @@ MODES = ("bootrom", "fullimage", "both")
 EVIDENCE_MAX_AGE = 300.0
 _ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 _MODEL_LINE = re.compile(r"(?:device|firmware|platform)\s*\.{2,}\s*([^\r\n]+)", re.I)
+_PM5_UID_LINE = re.compile(
+    r"^\s*(?:\[[^\]\r\n]+\]\s*)?--=\s*Processor Unique ID:\s*0x([0-9a-f]{24})\s*$", re.I
+)
 _RDV4_SIGNATURE_OK = re.compile(r"^\s*(?:\[[^\]]+\]\s*)?Signature\.{2,}\s*\(\s*ok\s*\)\s*$", re.I | re.M)
 _RDV4_GENUINE = re.compile(r"\bGenuine Proxmark3 RDV4 signature detected\b", re.I)
 _BOOTLOADER_CAPACITY = re.compile(
@@ -64,6 +67,7 @@ class DeviceEvidence:
     probe_kind: str = "current"
     probe_binary_sha256: str | None = None
     legacy_signature_output: str | None = None
+    processor_uid: str | None = None
 
 
 @dataclass(frozen=True)
@@ -340,8 +344,16 @@ def parse_version_output(output: str, port: str, *, observed_at: float | None = 
     if len(found) != 1:
         raise FlashError("Live hw version did not identify exactly one supported firmware platform")
     model = found.pop()
+    # PM5's AT32F437 reports its factory 96-bit UID through RRG hw version.
+    # It lets a wireless flash bind later probes to the same physical mainchip
+    # even when a BLE address or DNS name remains unchanged.
+    uid_lines = [_PM5_UID_LINE.fullmatch(line) for line in clean.splitlines()]
+    uids = [match.group(1).upper() for match in uid_lines if match is not None]
+    processor_uid = (uids[0] if model == "pm5" and len(uids) == 1
+                     and uids[0] != "0" * 24 else None)
     return DeviceEvidence(model, validate_endpoint(port), time.time() if observed_at is None else observed_at,
-                          clean, usb_product, usb_serial, usb_generation)
+                          clean, usb_product, usb_serial, usb_generation,
+                          processor_uid=processor_uid)
 
 
 def usb_enumeration_generation(port: str | Path, sysfs_root: Path = Path("/sys")) -> str | None:
@@ -385,6 +397,17 @@ def requires_same_device_confirmation(previous_generation: str | None,
     return False
 
 
+def _require_stable_usb_probe(before, before_generation: str | None,
+                              after, after_generation: str | None) -> None:
+    """Do not attach a live response to descriptors from a new USB device."""
+    for field in ("vendor_id", "product_id", "serial"):
+        old, new = getattr(before, field, None), getattr(after, field, None)
+        if old != new:
+            raise FlashError("USB identity changed during live device probe")
+    if before_generation != after_generation:
+        raise FlashError("USB identity changed during live device probe")
+
+
 def probe_device(client: Path, port: str, *, timeout: float = 20.0,
                  legacy_rdv4_bundle: BundleInfo | None = None,
                  runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> DeviceEvidence:
@@ -397,12 +420,19 @@ def probe_device(client: Path, port: str, *, timeout: float = 20.0,
     if not client.is_file():
         raise FlashError(f"Proxmark client is missing: {client}")
     port = validate_endpoint(port)
+    usb_port = _transport(port) == "usb"
+    before_usb = probe_usb_identity(port) if usb_port else None
+    before_generation = usb_enumeration_generation(port) if usb_port else None
     try:
         result = runner([str(client), "--port", port, "--command", "hw version"],
                         cwd=client.parent.parent, capture_output=True, text=True,
                         timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise FlashError(f"Live device probe failed: {exc}") from exc
+    first_usb = probe_usb_identity(port) if usb_port else None
+    first_generation = usb_enumeration_generation(port) if usb_port else None
+    if usb_port:
+        _require_stable_usb_probe(before_usb, before_generation, first_usb, first_generation)
     probe_kind = "current"
     binary_sha256 = None
     original_usb = None
@@ -428,14 +458,33 @@ def probe_device(client: Path, port: str, *, timeout: float = 20.0,
         legacy = verified.legacy_rdv4_probe.resolve()
         if _transport(port) != "usb":
             raise FlashError("Legacy RDV4 migration requires a direct USB endpoint")
-        original_usb = probe_usb_identity(port)
-        original_generation = usb_enumeration_generation(port)
-        try:
-            result = runner([str(legacy), "--port", port, "--command", "hw version"],
-                            cwd=legacy.parent, capture_output=True, text=True,
-                            timeout=timeout, check=False)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise FlashError(f"Legacy RDV4 read-only identity probe failed: {exc}") from exc
+        original_usb = first_usb
+        original_generation = first_generation
+        legacy_argv = [str(legacy), "--port", port, "--command", "hw version"]
+        for attempt in range(2):
+            try:
+                result = runner(legacy_argv, cwd=legacy.parent, capture_output=True,
+                                text=True, timeout=timeout, check=False)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise FlashError(f"Legacy RDV4 read-only identity probe failed: {exc}") from exc
+            if result.returncode == 0:
+                break
+            if attempt == 0:
+                # The older client can lose the first USB-CDC handoff after
+                # the current client closes. Retry only this read-only query,
+                # and only while the original serial and enumeration persist.
+                if (original_usb is None or not original_usb.serial
+                        or original_generation is None):
+                    raise FlashError("Legacy RDV4 retry requires a stable USB serial and enumeration")
+                interim_usb = probe_usb_identity(port)
+                interim_generation = usb_enumeration_generation(port)
+                _require_stable_usb_probe(original_usb, original_generation,
+                                          interim_usb, interim_generation)
+                time.sleep(1.0)
+                retry_usb = probe_usb_identity(port)
+                retry_generation = usb_enumeration_generation(port)
+                _require_stable_usb_probe(original_usb, original_generation,
+                                          retry_usb, retry_generation)
         if result.returncode != 0:
             raise FlashError("Legacy RDV4 read-only client could not complete hw version")
         with legacy.open("rb") as handle:
@@ -444,11 +493,14 @@ def probe_device(client: Path, port: str, *, timeout: float = 20.0,
                 digest.update(block)
             binary_sha256 = digest.hexdigest()
         probe_kind = "legacy_rdv4_v7"
-    usb = probe_usb_identity(port) if _transport(port) == "usb" else None
+    usb = probe_usb_identity(port) if legacy is not None else first_usb
+    generation = usb_enumeration_generation(port) if legacy is not None else first_generation
+    if legacy is not None:
+        _require_stable_usb_probe(original_usb, original_generation, usb, generation)
     evidence = parse_version_output(result.stdout + "\n" + result.stderr, port,
                                     usb_product=usb.product if usb else None,
                                     usb_serial=usb.serial if usb else None,
-                                    usb_generation=usb_enumeration_generation(port) if usb else None)
+                                    usb_generation=generation)
     if probe_kind != "current" and evidence.model != "rdv4":
         raise FlashError("Legacy v7 client did not identify RDV4 hardware; flashing remains blocked")
     signature_output = None
@@ -465,9 +517,7 @@ def probe_device(client: Path, port: str, *, timeout: float = 20.0,
             raise FlashError("Legacy RDV4 external-flash signature could not be verified; flashing remains blocked")
         newer_usb = probe_usb_identity(port)
         newer_generation = usb_enumeration_generation(port)
-        if (original_usb.serial and newer_usb.serial and original_usb.serial != newer_usb.serial
-                or original_generation and newer_generation and original_generation != newer_generation):
-            raise FlashError("USB identity changed during legacy RDV4 read-only checks")
+        _require_stable_usb_probe(usb, generation, newer_usb, newer_generation)
         evidence = replace(evidence, usb_product=newer_usb.product,
                            usb_serial=newer_usb.serial, usb_generation=newer_generation)
     return replace(evidence, probe_kind=probe_kind, probe_binary_sha256=binary_sha256,
@@ -619,6 +669,8 @@ def prepare_flash(bundle_root: Path, model: str, port: str, mode: str,
             raise FlashError("The first PM5 bootrom and fullimage flash must use USB")
     if mode in ("bootrom", "both") and transport != "usb":
         raise FlashError("Bootrom flashing requires USB")
+    if model == "pm5" and transport != "usb" and not evidence.processor_uid:
+        raise FlashError("Wireless PM5 flashing requires its 96-bit Processor Unique ID in hw version; use USB if this firmware does not report it")
     if check_access:
         _preflight_port(port)
     try:
@@ -730,6 +782,8 @@ def prepare_bwm_upgrade(bundle_root: Path, port: str, evidence: DeviceEvidence,
         raise FlashError("Charge the PM5 battery to at least 50% before upgrading the BWM")
     if _transport(port) not in ("usb", "ble"):
         raise FlashError("Use USB or BLE for a guided BWM module upgrade")
+    if _transport(port) == "ble" and not evidence.processor_uid:
+        raise FlashError("Wireless BWM upgrade requires the PM5 Processor Unique ID in hw version; use USB if it is unavailable")
     if check_access:
         _preflight_port(port)
     try:
@@ -875,6 +929,10 @@ def revalidate_flash_start(plan: FlashPlan, port: str | None = None,
             raise FlashError("Live device model changed after flash preflight")
         if fresh.probe_kind != plan.evidence.probe_kind:
             raise FlashError("Device firmware protocol changed after flash preflight; prepare a new plan")
+        if plan.model == "pm5" and _transport(selected) != "usb" and (
+                not plan.evidence.processor_uid
+                or fresh.processor_uid != plan.evidence.processor_uid):
+            raise FlashError("PM5 Processor Unique ID changed or is missing after wireless flash preflight")
         if plan.mode == "bwm":
             status = probe_bwm_status(bundle.client, selected)
             if status.charge_percent < 50:
@@ -945,6 +1003,7 @@ class FlashJob:
                     (self.plan.bundle.path / MANIFEST).read_bytes()).hexdigest(),
                 model=self.plan.model, mode=self.plan.mode,
                 probe_kind=self.plan.evidence.probe_kind,
+                processor_uid=self.plan.evidence.processor_uid,
                 port=self.active_port,
                 usb_serial=self.plan.evidence.usb_serial,
                 usb_generation=self.active_usb_generation,
@@ -1047,9 +1106,20 @@ class FlashJob:
         if self.state != "awaiting_verification":
             raise FlashError("The flash command has not finished successfully")
         port = validate_endpoint(port)
+        # A wireless endpoint has no USB serial to bind a post-flash response
+        # to the target.  A different BLE address or network endpoint could be
+        # another PM5 running the same image, so do not report it as verified.
+        # USB reconnects may move tty nodes; their serial is checked below.
+        if port != self.plan.port and (
+                _transport(port) != "usb" or _transport(self.plan.port) != "usb"):
+            raise FlashError("Verify a wireless flash through the same endpoint used for the write")
         device = probe_device(self.plan.bundle.client, port, timeout=timeout, runner=runner)
         if device.model != self.plan.model:
             raise FlashError("Reconnected device model does not match the flashed profile")
+        if self.plan.model == "pm5" and _transport(self.plan.port) != "usb" and (
+                not self.plan.evidence.processor_uid
+                or device.processor_uid != self.plan.evidence.processor_uid):
+            raise FlashError("PM5 Processor Unique ID changed or is missing after wireless flash")
         if _transport(port) == "usb":
             original = self.plan.evidence.usb_serial
             if original and device.usb_serial and original != device.usb_serial:

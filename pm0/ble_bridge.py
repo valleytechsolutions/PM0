@@ -74,7 +74,11 @@ class BwmBridge:
                         self._ready.set()
                     else:
                         self._unsafe_listener.set()
-                if "device disconnected" in line.lower():
+                # The pinned bridge can abandon its BLE writer task on a GATT
+                # write error while its TCP listener and process remain alive.
+                # Stop offering that dead link as a working connection.
+                if ("device disconnected" in line.lower()
+                        or "ble write error:" in line.lower()):
                     self._disconnected.set()
         finally:
             self._eof.set()

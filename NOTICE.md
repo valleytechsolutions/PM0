@@ -10,4 +10,12 @@ PM0 includes [PyAmiibo 0.2](https://github.com/tobywf/pyamiibo) by Toby Fleming 
 
 The `packaging/pm0.rules` udev rule follows the upstream [Proxmark3 Linux dialout rule](https://github.com/RfidResearchGroup/proxmark3/blob/master/driver/77-pm3-usb-device-blacklist-dialout.rules). The PM0 crown mark in `packaging/icon.svg` and its PNG exports was created for PM0 as a distinct project mark. It is not the RfidResearchGroup logo or an indication of endorsement.
 
+The field workflow menu was informed by the Proxmark payloads in [RaspyJack](https://github.com/7h30th3r0n3/Raspyjack), copyright © 2025 7h30th3r0n3, available under the [MIT license](https://github.com/7h30th3r0n3/Raspyjack/blob/main/LICENSE). PM0's workflow descriptors and validation were written for PM0's existing RRG client; no RaspyJack source or artwork is included. [The feature comparison](docs/RASPYJACK.md) records which ideas were adopted and which still need hardware validation.
+
 PM0 is an independent interface and is not an official RfidResearchGroup release.
+
+The full [credits and provenance registry](docs/CREDITS.md) distinguishes direct adaptations, separately bundled source, declared runtime dependencies, platform credits, and interface inspiration. It links the original author and license records and documents the unrecorded exact Quartermaster import revision and remaining transitive inventory work.
+
+The checked read-only bootloader adaptation is recorded in `patches/apply_bootloader_probe.py` and in compatible bundle manifests. The graphics bridge `patches/guidummy_pm0.cpp` carries its own GPL-3.0-or-later notice, which remains intact alongside PM0's project-level GPL-3.0-only license.
+
+The source-notice inventory contains unresolved restrictive-use notices in nine files of the reviewed RRG source. This is a publication gate for full bundled releases, not permission to remove or replace original notices. The separately bundled legacy probe has its own corresponding-source and notice requirements. Public source availability does not mean that these redistribution reviews or physical acceptance are complete.
