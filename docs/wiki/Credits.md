@@ -11,6 +11,8 @@ The [credits and provenance registry](../CREDITS.md) records direct adaptations,
 | PyAmiibo 0.2 | Unmodified vendored source and license, with the original source archive and SHA-256 provenance. |
 | RaspyJack | Proxmark workflow and saved-file interface inspiration; no implementation or artwork copied. |
 | Cardputer Zero / AppBuilder | Target platform and application packaging ecosystem. |
+| CardputerZero/packages | Official listing policy used separately for the store metadata review; not application code imported into PM0. |
+| DejaVu font project | DejaVu Sans fonts used by the Cardputer interface and target-font documentation previews. |
 | Python, Pillow, BlueZ, Bleak, and declared script/runtime dependencies | Separately maintained dependencies, credited with their authoritative source/license links in the registry. |
 
 Credits preserve the original project's ownership. They do not imply endorsement, merge approval, or completed hardware validation. PM0's black and gold crown is a distinct project mark.

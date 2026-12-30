@@ -59,11 +59,13 @@ def automatic_bluetooth_candidates(devices: list[BluetoothDevice],
 
 def connect_bluetooth(client: Path, device: BluetoothDevice, *, code: str | None = None,
                       progress: Callable[[str], None] = lambda message: None,
-                      cancelled: Callable[[], bool] = lambda: False) -> BluetoothLink:
+                      cancelled: Callable[[], bool] = lambda: False,
+                      probe_timeout: int = 25, pair_if_needed: bool = True) -> BluetoothLink:
     """Pair Classic once if necessary, then verify the native RRG transport.
 
     BWM normally accepts an unbonded BLE connection. Bond it only when the user
-    explicitly supplies a passkey. This helper never writes device firmware.
+    explicitly supplies a passkey. A quick reconnect can disable pairing and
+    shorten the identity-check timeout. This helper never writes firmware.
     """
     from .flash import parse_version_output
 
@@ -74,19 +76,23 @@ def connect_bluetooth(client: Path, device: BluetoothDevice, *, code: str | None
 
     if device.transport_hint not in {"bt", "ble"}:
         raise ValueError("Choose Bluetooth Classic or BLE for this renamed module")
+    if not 1 <= probe_timeout <= 30:
+        raise ValueError("Bluetooth identity timeout must be 1–30 seconds")
+    if code is not None and not pair_if_needed:
+        raise ValueError("A pairing code requires explicit pairing")
     connection = bluetooth_connection_choices(device)[0]
-    if connection.kind == "bt" and (not device.paired or code is not None):
+    if pair_if_needed and connection.kind == "bt" and (not device.paired or code is not None):
         stage("Pairing BlueShark…")
         paired = pair_blueshark(device.address, code or "1234", cancelled=cancelled)
         if not paired.paired:
             raise RuntimeError("BlueShark pairing was not confirmed")
-    elif connection.kind == "ble" and code is not None:
+    elif pair_if_needed and connection.kind == "ble" and code is not None:
         stage("Pairing Proxmark 5 BWM…")
         paired = pair_bwm(device.address, code, cancelled=cancelled)
         if not paired.paired:
             raise RuntimeError("BWM pairing was not confirmed")
-    stage("Checking Proxmark hardware over Bluetooth…")
-    result = run_command(client, connection.port, "hw version", timeout=25)
+    stage(f"Checking {connection.label} hardware over Bluetooth (up to {probe_timeout} seconds)…")
+    result = run_command(client, connection.port, "hw version", timeout=probe_timeout)
     if result.timed_out or result.returncode != 0:
         raise RuntimeError("No live hardware reply. Check module power, range, and that another client is not using it.")
     evidence = parse_version_output(result.output, connection.port)
@@ -97,6 +103,41 @@ def connect_bluetooth(client: Path, device: BluetoothDevice, *, code: str | None
     label = "BlueShark · RDV4" if expected == "rdv4" else "Proxmark 5 · BWM"
     return BluetoothLink(Connection(label, connection.port, connection.kind),
                          evidence.model, result.output)
+
+
+def connect_or_discover_bluetooth(
+    client: Path, verified_endpoints: tuple[str, ...] = (), *,
+    progress: Callable[[str], None] = lambda message: None,
+    cancelled: Callable[[], bool] = lambda: False,
+) -> BluetoothLink | list[BluetoothDevice]:
+    """Try one previously verified module, then discover nearby candidates.
+
+    Reconnection needs a new live identity response, but no advertisement or
+    fresh pairing attempt. Multiple remembered modules go through discovery
+    so the caller can choose among the products actually seen nearby.
+    """
+    def stage(message):
+        if cancelled():
+            raise RuntimeError("Bluetooth connection cancelled")
+        progress(message)
+
+    known = tuple(dict.fromkeys(validate_endpoint(item) for item in verified_endpoints))
+    known = tuple(item for item in known if item.startswith(("bt:", "ble:")))
+    if len(known) == 1:
+        scheme, address = known[0].split(":", 1)
+        label = "BlueShark" if scheme == "bt" else "PM5 BWM"
+        stage(f"Reconnecting saved {label}…\nChecking live hardware (up to 8 seconds).")
+        device = BluetoothDevice(address, label, scheme, False)
+        try:
+            return connect_bluetooth(client, device, progress=progress, cancelled=cancelled,
+                                     probe_timeout=8, pair_if_needed=False)
+        except (RuntimeError, OSError, ValueError):
+            stage("Saved module did not reply. Searching nearby modules…")
+    stage("Looking for BlueShark or PM5 BWM (up to 25 seconds)…\n"
+          "Keep the module powered and close. Esc cancels.")
+    devices = scan_bluetooth(25, fresh_only=True)
+    stage("Checking discovered module names…")
+    return automatic_bluetooth_candidates(devices, known)
 
 
 def bluetooth_connection_choices(device: BluetoothDevice) -> list[Connection]:
@@ -262,7 +303,9 @@ def _pair_bluetooth(address: str, code: str, scheme: str, label: str,
                 if "failed to pair" in lower or "authenticationfailed" in lower:
                     reason = re.search(r"org\.bluez\.error\.[a-z]+", lower)
                     detail = f" ({reason.group(0)})" if reason else ""
-                    raise RuntimeError(f"{label} pairing failed{detail}; check the passkey and module pairing mode")
+                    advice = ("check the passkey and module pairing mode" if sent_code else
+                              "no PIN/passkey request arrived; check module power, range, and other connected clients")
+                    raise RuntimeError(f"{label} pairing failed{detail}; {advice}")
             if paired:
                 break
         if not paired:

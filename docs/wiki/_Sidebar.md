@@ -15,4 +15,5 @@
 - [Architecture](Architecture.md)
 - [Status and limitations](Status-and-limitations.md)
 - [Development](Development.md)
+- [Store submission](Store-submission.md)
 - [Credits](Credits.md)

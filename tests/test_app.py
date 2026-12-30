@@ -564,6 +564,40 @@ class AppTests(unittest.TestCase):
         self.assertEqual(load_endpoints(self.app.verified_bluetooth_path), [link.connection.port])
         self.assertEqual(self.app.output_title, "Bluetooth connected")
 
+    def test_quick_reconnect_uses_verified_result_and_opens_console_on_enter(self):
+        link = BluetoothLink(Connection("BlueShark · RDV4", "bt:01:23:45:67:89:AB", "bt"), "rdv4", "")
+        self.app.results.put(("bluetooth_auto_scan", link, None))
+        self.app.tick()
+        self.assertEqual(self.app.active, link.connection)
+        self.assertEqual(load_endpoints(self.app.verified_bluetooth_path), [link.connection.port])
+        self.assertEqual(self.app.screen, "bluetooth_connected")
+        self.assertEqual(self.app.render().size, (WIDTH, HEIGHT))
+        with patch.object(self.app, "_ensure_terminal", return_value=True) as terminal:
+            self.app.handle(Key("ENTER"))
+        terminal.assert_called_once_with()
+        self.assertEqual(self.app.screen, "console")
+
+    def test_cancelled_quick_reconnect_discards_late_success(self):
+        link = BluetoothLink(Connection("PM5 BWM", "ble:01:23:45:67:89:AB", "ble"), "pm5", "")
+        self.app.bluetooth_setup_running = self.app.busy = True
+        self.app._bluetooth_cancel.set()
+        self.app.results.put(("bluetooth_auto_scan", link, None))
+        self.app.tick()
+        self.assertIsNone(self.app.active)
+        self.assertEqual(load_endpoints(self.app.verified_bluetooth_path), [])
+        self.assertFalse(self.app.busy)
+
+    def test_bluetooth_failure_has_direct_retry_and_rescan_actions(self):
+        device = BluetoothDevice("01:23:45:67:89:AB", "BlueShark", "bt", False)
+        self.app.bluetooth_target = device
+        self.app.screen = "bluetooth_retry"
+        with patch.object(self.app, "_connect_bluetooth") as connect:
+            self.app.handle(Key("TEXT", "r"))
+        connect.assert_called_once_with(device)
+        with patch.object(self.app, "_auto_bluetooth") as scan:
+            self.app.handle(Key("TEXT", "s"))
+        scan.assert_called_once_with()
+
     def test_failed_connection_offers_code_retry_without_saving_endpoint(self):
         self.app.bluetooth_target = BluetoothDevice("01:23:45:67:89:AB", "BlueShark", "bt", False)
         self.app.results.put(("bluetooth_connect", None, "Pairing failed"))

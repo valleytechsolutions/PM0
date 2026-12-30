@@ -38,6 +38,20 @@ def _write(path: Path, content: str, executable: bool = False) -> None:
     path.chmod(0o755 if executable else 0o644)
 
 
+def _installed_size(stage: Path) -> int:
+    """Estimate the installed payload in KiB, excluding Debian control data.
+
+    Count links themselves rather than their targets so the current-bundle
+    and documentation aliases do not count their content twice.
+    """
+    size = 0
+    for path in stage.rglob("*"):
+        if path.relative_to(stage).parts[0] == "DEBIAN":
+            continue
+        size += 1 if path.is_symlink() or path.is_dir() else (path.stat().st_size + 1023) // 1024
+    return size
+
+
 def _runtime_dependencies(client: Path, helpers: Iterable[Path] = ()) -> str:
     """Resolve Debian library packages for the client and bundled helpers."""
     if platform.machine().lower() not in {"aarch64", "arm64"}:
@@ -167,6 +181,7 @@ def build(out: Path, bundle: Path | None = None, *, compression: str = "xz") -> 
         _write(
             control,
             f"Package: {name}\nVersion: {version}\nArchitecture: {architecture}\n"
+            f"Installed-Size: {_installed_size(stage)}\n"
             "Maintainer: Valleytech Custom Solutions <alarqawi@valleytechsolutions.tech>\n"
             f"Depends: python3 (>= 3.11), python3-pil, bluez{script_dependencies}{library_dependencies}\n"
             "Section: APPLaunch\nPriority: optional\n"

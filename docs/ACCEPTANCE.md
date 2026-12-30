@@ -330,6 +330,17 @@ revision above. Do not equate an updater success message with a working module.
 
 ## Updates and AppStore gate
 
+### 0.1.26 Bluetooth reconnect checks
+
+- [ ] On a reviewed 0.1.26 package, connect each module for the first time and confirm the live hardware check completes before its endpoint is remembered. Record BlueShark Classic and PM5/BWM BLE results separately.
+- [ ] With exactly one verified module saved, restart PM0 and use **Connections → Connect Bluetooth**. Confirm a working saved module reconnects without a fresh scan or new pairing-code request. Record actual elapsed time; the eight-second timeout is for the client identity check, not the whole setup process.
+- [ ] Turn that module off and retry. Confirm PM0 falls back to discovery and does not report a connected device from the saved address alone.
+- [ ] With both verified modules saved and powered nearby, confirm the fresh scan and chooser identify the intended family. Select each in turn and verify the live identity response.
+- [ ] On a connection failure, check **R** retry, **S** automatic setup, **Enter** masked code input and **Esc** return. On success, **Enter** must open Console on the verified endpoint.
+- [ ] Cancel during reconnect and during discovery. Confirm no late result becomes selected or saved. Confirm the current bounded worker ends before another setup starts.
+
+### Existing release checks
+
 - [x] Resolve `master`, latest stable, and any published prerelease to exact
   upstream commits. If no prerelease exists, show that state clearly. On the
   stock Cardputer Zero, `pm0-update --check` resolved master to

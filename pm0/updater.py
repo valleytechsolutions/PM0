@@ -596,8 +596,11 @@ def rollback(root: Path | None = None) -> str:
             return previous_info.sha
         system = SYSTEM_BUNDLES / "current"
         if current and system.is_dir():
+            # Validate the fallback before discarding the user's working
+            # selection, just as we do for a previous user-installed bundle.
+            system_info = load_manifest(system, verify_files=True)
             (root / "current").unlink()
-            return load_manifest(system).sha
+            return system_info.sha
         raise BundleError("No previous PM0 client is available")
 
 

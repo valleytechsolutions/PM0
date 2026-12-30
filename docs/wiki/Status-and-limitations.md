@@ -1,6 +1,6 @@
 # Status and limitations
 
-PM0 0.1.25 is source-preview work. Public documentation and source availability do not mean the complete package is accepted for every target device or ready for Cardputer Zero AppStore submission.
+PM0 0.1.26 is source-preview work. The last recorded private Cardputer installation remains 0.1.25. The new reconnect interface and review fixes have host-test evidence but need a new package and physical acceptance. Public documentation and source availability do not mean the complete package is accepted for every target device or ready for Cardputer Zero AppStore submission.
 
 ## Recorded evidence
 
@@ -26,3 +26,5 @@ RaspyJack's Proxmark interface ideas informed PM0. Its PN532, nfcpy, ST25R3916, 
 ## Public release readiness
 
 A full public ARM64 bundle and AppStore submission remain blocked on complete target-device acceptance and the unresolved redistribution review for nine upstream files with restrictive-use notices. A source build is not an assurance that redistribution of every bundled component has been cleared. Original authorship and notices remain retained; see [Credits](Credits.md).
+
+The [review record](../REVIEW.md) lists the corrected code issues. [Store submission](Store-submission.md) separates a passing metadata check from final package validation, physical evidence and store acceptance. Demonstrations remain deferred; renderer previews do not replace the store's requested real-device video.

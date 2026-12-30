@@ -23,6 +23,9 @@ Start with the [illustrated visual tour](Visual-tour.md) for screen-by-screen in
 | [Maintenance and support](Maintenance-and-support.md) | Check installed state, prepare offline, and report reproducible failures. |
 | [Architecture](Architecture.md) | Understand interface, client, bundle, transport, and supervisor boundaries. |
 | [Development](Development.md) | Build, test, document, and report changes. |
+| [Store submission](Store-submission.md) | Review the current blockers, official submission route and required evidence. |
 | [Credits](Credits.md) | Sources, adaptations, dependencies, licenses, and original contributors. |
 
 These pages are mirrored in the [source documentation directory](https://github.com/valleytechsolutions/PM0/tree/feature/field-workflows/docs/wiki). The feature branch contains the current preview work; the default branch may lag until review and merge.
+
+Source preview 0.1.26 adds [simpler Bluetooth reconnect and retry controls](Connections.md). The [code review](../REVIEW.md) records fixes and the checks that remain before a public binary release.

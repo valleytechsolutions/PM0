@@ -19,12 +19,33 @@ USB descriptors alone never authorize a firmware profile. Prefer stable `/dev/se
 
 1. Turn on the BlueShark Bluetooth radio or PM5 BWM. Keep it close to the Cardputer for the first connection.
 2. Open **Connections → Connect Bluetooth**, or press **C** in Connections.
-3. PM0 performs a bounded active scan. A single recognized product is selected automatically; several matches open a chooser.
+3. If exactly one previously verified Bluetooth endpoint is saved, PM0 first tries an identity check with an eight-second client timeout. This quick path does not start discovery or submit a pairing code. If it cannot verify the module, or if several endpoints are remembered, PM0 performs an active scan of up to 25 seconds. A single recognized nearby product is selected automatically; several matches open a chooser.
 4. For an unpaired BlueShark, PM0 tries the factory PIN once. If it uses a different PIN, enter it in the retry screen.
 5. PM5/BWM normally tries open BLE first. If pairing protection is enabled, use the passkey retry or select its BLE endpoint and press **P**.
-6. PM0 checks the live `hw version` response before remembering an automatic or selected wireless connection. Open Console to use the selected endpoint.
+6. PM0 checks the live `hw version` response before remembering an automatic or selected wireless connection. On **Bluetooth connected**, press **Enter** to open Console or **Esc** to return Home.
 
-Pairing codes are not saved in PM0's connection settings. A previously verified address can be recognized when its name is missing. Removing its saved endpoint with **D** also removes that automatic recognition. Fresh scan evidence is still required for automatic setup.
+Pairing codes are not saved in PM0's connection settings. A previously verified address can reconnect even when it is not advertising a name, provided the live identity check succeeds. Removing its saved endpoint with **D** also removes that automatic recognition. Discovery of a new module still requires a fresh scan report. Manually saving an address does not qualify it for quick reconnect until a live check has verified it.
+
+The timeouts are bounds on individual steps, not a guaranteed total connection time. Pairing, BlueZ queries and process cleanup can take additional time. **Esc** cancels setup; the current bounded operation finishes before its worker exits, and late results are discarded.
+
+## Retry without starting over
+
+On **Bluetooth not connected**:
+
+| Key | Action |
+| --- | --- |
+| **R** | Retry the selected module. BlueShark uses its normal pairing path if needed; BWM tries its existing/open BLE connection. |
+| **Enter** | Enter the module's actual PIN or passkey. Input is masked and PM0 does not save the code. |
+| **S** | Restart automatic connection setup and discovery. |
+| **Esc** | Return to Connections. |
+
+If the error says no PIN/passkey request arrived, changing the code will not establish that the radio is reachable. Check module power, distance and whether another client is connected first. A pairing failure after code entry can instead require checking the actual configured code. PM0 does not reset a module, delete existing bonds or disable pairing protection automatically.
+
+For a battery-powered RDV4, turn **Battery** and **BTpower** on. USB power alone and battery-powered operation are separate checks. For PM5, power the device and ensure its BWM Bluetooth radio is enabled. Bluetooth is a local radio link and does not require Internet access.
+
+## When both devices are available
+
+With several verified endpoints saved, PM0 scans before choosing. If both BlueShark and PM5/BWM are seen, the chooser shows the device family and the final address bytes so the two can be distinguished. Highlight the intended device and press Enter. PM0 does not probe all remembered modules or silently select the first saved address.
 
 A generic HC-05 name or an unnamed new radio is not automatically treated as a Proxmark. Use **Scan Bluetooth**, identify the correct physical module, and explicitly select Classic or BLE. PM0 then checks its live hardware response. A nearby serial radio is not necessarily your device.
 

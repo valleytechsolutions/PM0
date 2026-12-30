@@ -71,6 +71,10 @@ A declared dependency does not mean every dependent script has passed runtime te
 
 PM0 targets stock Cardputer Zero OS and its APPLaunch application environment; the [CardputerZero AppBuilder project](https://github.com/CardputerZero/AppBuilder) provides the application packaging/submission ecosystem. This is a target-platform credit, not a claim that its implementation is copied into PM0.
 
+The 0.1.26 listing review used the official [CardputerZero/packages metadata policy at e0f4ce5](https://github.com/CardputerZero/packages/blob/e0f4ce5fba511e0463da0da5618d043054c25215/.github/scripts/store_meta_policy.py) and [AppBuilder requirements at d024caa](https://github.com/CardputerZero/AppBuilder/blob/d024caa7286f993d5b48e187a8c0c5dae2975d90/docs/APP_BUILDER_JSON.md). Those validation tools were run separately; their implementation has not been copied into the PM0 application. Passing metadata validation is not store approval.
+
+The interface's target-font previews use DejaVu Sans and DejaVu Sans Bold from the DejaVu font project. The images are produced by PM0's renderer with isolated sample state. Their [image inventory](../screenshots/README.md) records the source relationship and hashes; they are not attributed to RRG or RaspyJack as original screenshots of those applications.
+
 Debian, the Linux kernel, GNU build tools, GCC/libstdc++, SWIG, the upstream client's linked libraries, and their contributors make the ARM64 build/runtime possible. See [Debian license information](https://www.debian.org/legal/licenses/), [GCC runtime license information](https://gcc.gnu.org/onlinedocs/libstdc++/manual/license.html), and [SWIG licensing](https://www.swig.org/legal.html). The actual binary dependencies are derived during packaging; their original package copyright files remain the authoritative installed notices.
 
 

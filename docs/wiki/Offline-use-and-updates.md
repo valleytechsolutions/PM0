@@ -76,6 +76,8 @@ pm0-update --bundle /path/to/pm0-bundle-<sha>-arm64.tar.gz
 
 Staging preserves the active client on failure. Activating changes the client selection only. **Rollback previous**, or `pm0-update --rollback`, selects the previous available client; it does not undo a completed device write.
 
+In source preview 0.1.26, returning to the bundled system client verifies its manifest and file hashes before removing the user-selected client link. A damaged fallback leaves the existing selection intact and reports the validation failure.
+
 ## Documentation offline
 
 The Debian package installs its README at `/usr/share/doc/pm0/README.md` and the wiki source pages, credits, and detailed audit/acceptance documents at `/usr/share/doc/pm0/guide/`. Relative links work in a local Markdown viewer. On-device **Help & controls** covers navigation without opening a browser. External project links still need a network unless their pages have been saved locally.

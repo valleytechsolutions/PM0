@@ -8,6 +8,8 @@ PM0 puts the [RfidResearchGroup Proxmark3 client](https://github.com/RfidResearc
 
 ## See the interface
 
+The current source preview is **0.1.26**. It adds a short reconnect check for one previously verified Bluetooth module, direct retry/rescan controls, and review fixes for rollback, appearance settings and package size reporting. See the [code review and remaining release blockers](docs/REVIEW.md) and [store submission status](docs/wiki/Store-submission.md). This source revision has not yet passed new on-device acceptance or been submitted to the store.
+
 Native **320 × 170**, lossless previews rendered by PM0 with isolated example state. These images document the interface; physical acceptance is recorded separately. Open the [complete illustrated tour](docs/wiki/Visual-tour.md) for captions, all five themes, controls, and task instructions.
 
 | Home | Command search |
@@ -36,7 +38,7 @@ The [documentation home](docs/wiki/Home.md) also covers [every Home menu feature
 | --- | --- |
 | Command catalog | Search exact command paths, summaries, and full help from the installed source-pinned bundle; browse script filenames and dependency hints. |
 | Interactive console | Persistent upstream terminal, completion, command history, editing, interrupt handling, and scrollback. The console uses the selected endpoint and can also run offline. |
-| Connections | USB candidates and serial-access checks; automatic BlueShark/PM5 recognition, a chooser for multiple matches, pairing, and live hardware verification before remembering a connection. Manual endpoints remain available. |
+| Connections | USB candidates and serial-access checks; quick reconnect to one verified saved module, automatic BlueShark/PM5 discovery, a chooser for multiple matches, pairing, and live hardware verification before remembering a connection. Retry, rescan and Console access are available directly from the result screen. |
 | Local diagnostics | System check and `pm0-doctor` inspect local installation and bundle state without opening a Proxmark or pairing a radio. |
 | Display and navigation | Five themes with green-on-black as default, a black and gold PM0 crown, contextual controls help, page navigation, local graph/picture viewing, and graph pan/zoom. |
 | Files and observations | Local saved-file browsing, bounded raw block viewers, explicit observation saving, and exports with SHA-256 sidecars. A matching ID or plausible file layout is not proof of a complete card read. |
@@ -67,12 +69,12 @@ python3 tools/build_deb.py --compression gzip \
   --bundle /path/to/pm0-bundle-<upstream-sha>-arm64.tar.gz
 ```
 
-For this checkout, the resulting package is `build/pm0_0.1.25_arm64.deb`. Copy the package and sidecar to the Cardputer. In the directory containing both files:
+For this checkout, the resulting package would be `build/pm0_0.1.26_arm64.deb`; this is a build output name, not a published download. Copy the reviewed package and sidecar to the Cardputer. In the directory containing both files:
 
 ```sh
-sha256sum -c pm0_0.1.25_arm64.deb.sha256
-sudo apt install --simulate --no-remove ./pm0_0.1.25_arm64.deb
-sudo apt install --no-remove ./pm0_0.1.25_arm64.deb
+sha256sum -c pm0_0.1.26_arm64.deb.sha256
+sudo apt install --simulate --no-remove ./pm0_0.1.26_arm64.deb
+sudo apt install --no-remove ./pm0_0.1.26_arm64.deb
 sudo udevadm control --reload-rules
 ```
 

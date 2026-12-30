@@ -22,8 +22,9 @@ from .ble_bridge import BwmBridge
 from .bwm_wifi import WifiJoinResult, WifiProcessGuard, run_bwm_wifi_join, validate_bwm_wifi_settings
 from .classic_dump import ClassicDump, inspect_classic_file
 from .iclass_dump import IclassDump, inspect_iclass_file
-from .connections import (automatic_bluetooth_candidates, bluetooth_connection_choices,
-                          connect_bluetooth, pair_blueshark, pair_bwm, scan_bluetooth)
+from .connections import (BluetoothLink, bluetooth_connection_choices,
+                          connect_bluetooth, connect_or_discover_bluetooth,
+                          pair_blueshark, pair_bwm, scan_bluetooth)
 from .controls import HELP_SCREENS, controls_text
 from .field_session import FieldSession
 from .key_activity import KeyActivity, KeyActivitySnapshot
@@ -739,10 +740,12 @@ class App:
         self._bluetooth_cancel.clear()
         self.bluetooth_target = None
         self.bluetooth_setup_running = True
-        self._show_output("Connect Bluetooth", "Turn on BlueShark BTpower or the PM5 BWM. Searching nearby devices…", back="devices")
+        self._show_output("Connect Bluetooth", "BlueShark: BTpower ON; Battery ON if unplugged.\nPM5: power ON with BWM Bluetooth enabled.\nKeep it nearby and close other clients.", back="devices")
         verified = tuple(self.verified_bluetooth)
-        self._task("bluetooth_auto_scan", lambda: automatic_bluetooth_candidates(
-            scan_bluetooth(25, fresh_only=True), verified))
+        client = self.client
+        self._task("bluetooth_auto_scan", lambda: connect_or_discover_bluetooth(
+            client, verified, cancelled=self._bluetooth_cancel.is_set,
+            progress=lambda message: self.results.put(("bluetooth_progress", message, None))))
 
     def _connect_bluetooth(self, device, code: str | None = None) -> None:
         if self.busy or self._bluetooth_cancel.is_set():
@@ -1004,15 +1007,17 @@ class App:
                         changed = True
                         continue
                 self.busy = False
+                if kind == "bluetooth_auto_scan" and isinstance(value, BluetoothLink):
+                    kind = "bluetooth_connect"
                 if kind in {"bluetooth_auto_scan", "bluetooth_connect"}:
                     self.bluetooth_setup_running = False
                 changed = True
                 if error:
                     if kind == "bluetooth_connect":
                         self.active = None
-                        hint = ("Enter to use a custom BlueShark PIN; Esc returns to Connections."
+                        hint = ("R retries. Enter changes the BlueShark PIN. S scans again; Esc returns."
                                 if self.bluetooth_target.transport_hint == "bt" else
-                                "If BWM pairing is enabled, Enter to enter its passkey. Otherwise check power and retry. Esc returns.")
+                                "R retries open BLE. If BWM pairing is enabled, Enter supplies its passkey. S scans again; Esc returns.")
                         self._show_output("Bluetooth not connected", error + "\n\n" + hint,
                                           back="devices", screen="bluetooth_retry")
                         continue
@@ -1079,7 +1084,7 @@ class App:
                         save_endpoints(self.verified_bluetooth_path, self.verified_bluetooth)
                     self.refresh()
                     self.active = value.connection
-                    self._show_output("Bluetooth connected", f"{value.connection.label}\nLive hardware identity verified.\n\nOpen Console or All commands to use your Proxmark. This connection works without Internet access.", back="home")
+                    self._show_output("Bluetooth connected", f"{value.connection.label}\nLive hardware identity verified.\n\nEnter opens Console. Esc returns Home.\nNo Internet connection needed.", back="home", screen="bluetooth_connected")
                 elif kind == "bluetooth":
                     self.scanned = value
                     self.refresh()
@@ -1812,6 +1817,11 @@ class App:
                 self.row_index = (self.row_index + 1) % len(self.bluetooth_candidates)
             elif key == "ENTER" and self.bluetooth_candidates:
                 self._connect_bluetooth(self.bluetooth_candidates[self.row_index])
+        elif self.screen == "bluetooth_connected":
+            if key == "ESC":
+                self._screen("home")
+            elif key == "ENTER" and self._ensure_terminal():
+                self._screen("console")
         elif self.screen == "bluetooth_retry":
             if key == "ESC":
                 self._screen("devices")
@@ -1819,6 +1829,10 @@ class App:
                 self.entry = "1234" if self.bluetooth_target.transport_hint == "bt" else "123456"
                 self.entry_kind = "bluetooth_code"
                 self._screen("entry_pin")
+            elif key.char.lower() == "r" and self.bluetooth_target:
+                self._connect_bluetooth(self.bluetooth_target)
+            elif key.char.lower() == "s":
+                self._auto_bluetooth()
         elif self.screen == "devices":
             options = self._device_options()
             if self._page_selection(key, len(options)):
@@ -2853,7 +2867,7 @@ class App:
             self._list(draw, [item.label for item in self.verify_connections], self.row_index,
                        top=47, row_height=20, visible=5)
             self._footer(draw, "Confirm same device  Enter probe")
-        elif self.screen in {"bluetooth_retry", "flash_confirm", "flash_progress", "flash_verify_pending", "flash_same_device_confirm", "flash_start_same_device_confirm", "flash_wireless_prior_confirm", "offline_activate_confirm", "workflow_confirm", "tag_verify_confirm", "bwm_wifi_confirm", "bwm_wifi_result", "output"}:
+        elif self.screen in {"bluetooth_connected", "bluetooth_retry", "flash_confirm", "flash_progress", "flash_verify_pending", "flash_same_device_confirm", "flash_start_same_device_confirm", "flash_wireless_prior_confirm", "offline_activate_confirm", "workflow_confirm", "tag_verify_confirm", "bwm_wifi_confirm", "bwm_wifi_result", "output"}:
             self._title(draw, self.output_title)
             self._text_lines(draw, self.output_lines, top=48, visible=8)
             footer = "Up/Down review  Enter next/flash" if self.screen == "flash_confirm" else (
@@ -2870,7 +2884,8 @@ class App:
                 "Enter readback  Esc cancel" if self.screen == "tag_verify_confirm" else
                 "Enter yes  Esc cancel" if self.screen == "flash_wireless_prior_confirm" else
                 "Enter select  Esc cancel" if self.screen == "offline_activate_confirm" else
-                "Enter pairing code  Esc back" if self.screen == "bluetooth_retry" else
+                "Enter Console  Esc Home" if self.screen == "bluetooth_connected" else
+                "R retry  Enter code  S scan  Esc back" if self.screen == "bluetooth_retry" else
                 "Esc cancel setup  Up/Down scroll" if self.screen == "output" and self.busy and self.bluetooth_setup_running else
                 "Please wait  Up/Down scroll" if self.screen == "output" and self.busy else
                 "Up/Down scroll  Esc back")

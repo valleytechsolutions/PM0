@@ -1,7 +1,7 @@
 """Offline controls reference for PM0's menus and upstream console."""
 
 HELP_SCREENS = frozenset({
-    "home", "devices", "bluetooth_choose", "bluetooth_retry", "catalog",
+    "home", "devices", "bluetooth_choose", "bluetooth_retry", "bluetooth_connected", "catalog",
     "catalog_detail", "files", "themes", "updates", "bundle_picker", "output",
 })
 
@@ -28,6 +28,7 @@ _CONTEXT = {
     "devices": (
         "Connections",
         "C: Connect Bluetooth. Fn+Right still moves one page.",
+        "One verified saved module gets a quick reconnect check before scanning. A new live reply is required.",
         "Enter: select a connection or action. Up/Down: one item. Left/Right: five items. Home/End: first/last item.",
         "I: USB identity and permissions. D: remove a saved endpoint and its automatic-recognition record.",
         "P: pair the selected BWM. B: start or stop its local bridge.",
@@ -43,6 +44,17 @@ _CONTEXT = {
         "Bluetooth connection",
         "Enter opens the PIN/passkey form. Esc returns to Connections.",
         "A failed connection is not saved as a verified endpoint. Check module power and any other connected client before retrying.",
+    ),
+    "bluetooth_retry": (
+        "Bluetooth retry",
+        "R retries the selected module. S discovers nearby modules again.",
+        "Enter supplies a pairing code; Esc returns to Connections. Codes are not saved by PM0.",
+        "If no code prompt arrived, check power, range and other connected clients first.",
+    ),
+    "bluetooth_connected": (
+        "Bluetooth connected",
+        "Enter opens Console using the verified endpoint. Esc returns Home.",
+        "The hardware identity check proves this connection responded; it does not validate every device function.",
     ),
     "catalog": (
         "All commands",

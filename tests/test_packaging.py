@@ -14,10 +14,20 @@ from PIL import Image
 
 from pm0 import __version__
 from tools.build_deb import (ROOT, SCRIPT_RUNTIME_PACKAGES, _runtime_dependencies,
-                             _staging_parent, build)
+                             _staging_parent, _installed_size, build)
 
 
 class PackagingTests(unittest.TestCase):
+    def test_installed_size_counts_payload_but_not_control_data(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            stage = Path(temporary)
+            payload = stage / "usr/share/pm0"
+            payload.mkdir(parents=True)
+            (payload / "sample.bin").write_bytes(b"x" * 2049)
+            (stage / "DEBIAN").mkdir()
+            (stage / "DEBIAN/control").write_bytes(b"x" * 10000)
+            self.assertEqual(_installed_size(stage), 6)
+
     def test_bundle_build_uses_output_volume_when_tmpfs_is_too_small(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -63,6 +73,9 @@ class PackagingTests(unittest.TestCase):
                 control = (stage / "DEBIAN/control").read_text(encoding="utf-8")
                 self.assertIn("Depends: python3 (>= 3.11), python3-pil, bluez", control)
                 self.assertIn("Architecture: all", control)
+                installed_size = next(line.partition(":")[2].strip() for line in control.splitlines()
+                                      if line.startswith("Installed-Size:"))
+                self.assertGreater(int(installed_size), 0)
                 Path(argv[-1]).write_bytes(b"test package")
                 inspected.append(True)
 

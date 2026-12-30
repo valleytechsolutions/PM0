@@ -574,6 +574,39 @@ class UpdaterTests(unittest.TestCase):
             self.assertTrue(info.system)
             self.assertEqual(info.sha, SHA)
 
+    def test_system_rollback_validates_before_removing_user_selection(self):
+        # Mock only the POSIX lock/link lookup so this regression also runs on
+        # Windows. The system manifest and its file hashes are read for real.
+        for damage in ("manifest", "client", None):
+            with self.subTest(damage=damage), tempfile.TemporaryDirectory() as temp:
+                folder = Path(temp)
+                make_bundle(folder)
+                system = folder / "system" / "current"
+                system.parent.mkdir()
+                (folder / "payload").rename(system)
+                user = folder / "user"
+                user.mkdir()
+                selection = user / "current"
+                selection.write_text("existing user selection", encoding="utf-8")
+                if damage == "manifest":
+                    (system / updater.MANIFEST).write_text("{}", encoding="utf-8")
+                elif damage == "client":
+                    (system / "client/proxmark3").write_bytes(b"damaged client")
+
+                def selected(_root, name):
+                    return user / "versions" / ("b" * 40) if name == "current" else None
+
+                with mock.patch.object(updater, "_lock", lambda _: nullcontext()), \
+                     mock.patch.object(updater, "_user_link", side_effect=selected), \
+                     mock.patch.object(updater, "SYSTEM_BUNDLES", system.parent):
+                    if damage:
+                        with self.assertRaises(updater.BundleError):
+                            updater.rollback(user)
+                        self.assertEqual(selection.read_text(), "existing user selection")
+                    else:
+                        self.assertEqual(updater.rollback(user), SHA)
+                        self.assertFalse(selection.exists())
+
     @unittest.skipIf(os.name != "posix", "atomic directory symlink replacement is POSIX-specific")
     def test_failed_candidate_handshake_preserves_active_client_and_rollback(self):
         with tempfile.TemporaryDirectory() as temp:

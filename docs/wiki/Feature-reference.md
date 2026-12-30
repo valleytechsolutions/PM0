@@ -1,6 +1,8 @@
 # Feature reference
 
-This index covers every Home entry in PM0 0.1.25. Menu presence means the interface path exists; it is not a claim that every upstream operation, device family, or transport has passed acceptance. The selected client, its resources, firmware compatibility, and hardware determine runtime availability.
+This index covers every Home entry in PM0 0.1.26. Menu presence means the interface path exists; it is not a claim that every upstream operation, device family, or transport has passed acceptance. The selected client, its resources, firmware compatibility, and hardware determine runtime availability.
+
+Source preview 0.1.26 first tries a short reconnect when one verified Bluetooth module is saved, then falls back to fresh discovery. Its result screen adds **R** to retry, **S** to scan again and **Enter** to open Console after verification. See the [connection guide](Connections.md) for pairing-code entry and both-device selection.
 
 ## Home menu
 

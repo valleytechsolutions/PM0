@@ -9,7 +9,7 @@ PM0's first target is stock Cardputer Zero OS on AArch64 Linux. The recorded har
 3. Install required Debian dependencies while network access is available, or arrange an offline Debian package source. A `.deb` does not contain every operating-system dependency.
 4. Keep a previous known-working package and bundle available. Preparing a recovery method is separate from keeping an old file.
 
-Public PM0 source is available, but a public bundled release and AppStore submission remain gated by hardware acceptance and redistribution review. A GitHub source archive is not an installable Cardputer package.
+Public PM0 source is available, but a public bundled release and AppStore submission remain gated by hardware acceptance and redistribution review. A GitHub source archive is not an installable Cardputer package. The example below uses the last recorded private package, 0.1.25. The current 0.1.26 source changes do not update an already installed application; use the actual version and checksum of a separately reviewed package.
 
 ## Install on the Cardputer
 
